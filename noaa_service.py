@@ -1,5 +1,6 @@
 import requests
 import time
+from concurrent.futures import ThreadPoolExecutor
 from typing import Dict, Any, Optional
 from datetime import datetime, timezone
 
@@ -220,12 +221,23 @@ def get_taf(icao_code: str) -> Dict[str, Any]:
 
 
 def get_noaa_package(icao_code: str) -> Dict[str, Any]:
-    """Объединенная функция для получения полного пакета METAR + TAF по ICAO."""
+    """Объединенная функция для параллельного получения пакета METAR + TAF по ICAO."""
     cleaned_icao = icao_code.strip().upper() if icao_code else ""
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        metar_future = pool.submit(get_metar, cleaned_icao)
+        taf_future = pool.submit(get_taf, cleaned_icao)
+        try:
+            metar_data = metar_future.result(timeout=10.0)
+        except Exception as e:
+            metar_data = {"available": False, "error": str(e), "raw": None, "temp_c": None}
+        try:
+            taf_data = taf_future.result(timeout=10.0)
+        except Exception as e:
+            taf_data = {"available": False, "error": str(e), "raw": None}
     return {
         "icao": cleaned_icao,
-        "metar": get_metar(cleaned_icao),
-        "taf": get_taf(cleaned_icao)
+        "metar": metar_data,
+        "taf": taf_data,
     }
 
 

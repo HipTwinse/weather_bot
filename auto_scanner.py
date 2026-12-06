@@ -803,7 +803,7 @@ async def collect_city_metrics(icao: str) -> Dict[str, Any]:
         try:
             noaa_data = await asyncio.wait_for(
                 asyncio.to_thread(get_noaa_package, icao),
-                timeout=7.0
+                timeout=12.0
             )
             if isinstance(noaa_data, dict) and noaa_data:
                 _NOAA_CACHE[icao] = {"ts": current_ts, "data": noaa_data}
