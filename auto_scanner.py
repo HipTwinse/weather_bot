@@ -25,9 +25,12 @@
 """
 
 import asyncio
+import ctypes
 from datetime import datetime, timedelta
+import gc
 import html
 import logging
+import os
 import re
 import time
 from typing import Any, Dict, List, Optional, Tuple
@@ -756,6 +759,32 @@ _WEATHER_METRICS_CACHE: Dict[str, Dict[str, Any]] = {}
 
 # Таймер дебаунса для защиты от выбивания стопов маркетмейкером: pos_id -> timestamp_начала_падения
 _POSITION_DROP_TRACKER: Dict[int, float] = {}
+
+
+def _cleanup_memory_after_cycle() -> None:
+    """Освобождает устаревшие кэши и возвращает неиспользуемую память ОС после цикла сканирования."""
+    now_ts = time.time()
+    for cache_dict, ttl in (
+        (_NOAA_CACHE, 600.0),
+        (_WEATHER_METRICS_CACHE, 2700.0),
+        (_FORECAST_CACHE, 3600.0),
+    ):
+        stale_keys = [k for k, v in cache_dict.items() if now_ts - float(v.get("ts", 0.0)) >= ttl]
+        for k in stale_keys:
+            cache_dict.pop(k, None)
+
+    try:
+        from polymarket_service import prune_expired_caches
+        prune_expired_caches(force_events=True)
+    except Exception:
+        pass
+
+    gc.collect()
+    if os.name == "posix":
+        try:
+            ctypes.CDLL("libc.so.6").malloc_trim(0)
+        except Exception:
+            pass
 
 
 async def collect_city_metrics(icao: str) -> Dict[str, Any]:
@@ -3017,6 +3046,7 @@ async def run_auto_scanner(bot: Bot) -> None:
 
             # 4. Расчет точного сна: если дайджест успешно доставлен — спим до следующего слота, иначе быстрый повтор через 15 сек
             if not current_checkpoint_slot or current_checkpoint_slot == _LAST_SENT_SLOT:
+                _cleanup_memory_after_cycle()
                 now_after = datetime.now(KHV_TZ)
                 sleep_secs, next_target, next_slot_str = get_next_sleep_seconds(now_after)
                 logger.info(

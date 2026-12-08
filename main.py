@@ -316,11 +316,11 @@ async def main() -> None:
         logger.critical("❌ КРИТИЧЕСКАЯ ОШИБКА: BOT_TOKEN не обнаружен в .env!")
         return
 
-    # 0. Настройка расширенного пула потоков для параллельного опроса NOAA и Open-Meteo
+    # 0. Настройка пула потоков для параллельного опроса NOAA и Open-Meteo (сбалансировано под 512 МБ RAM)
     import concurrent.futures
     try:
         loop = asyncio.get_running_loop()
-        loop.set_default_executor(concurrent.futures.ThreadPoolExecutor(max_workers=20, thread_name_prefix="WeatherWorker"))
+        loop.set_default_executor(concurrent.futures.ThreadPoolExecutor(max_workers=8, thread_name_prefix="WeatherWorker"))
     except Exception as e_pool:
         logger.debug(f"Не удалось переопределить default_executor: {e_pool}")
 

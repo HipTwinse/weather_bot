@@ -57,6 +57,20 @@ _GLOBAL_WEATHER_EVENTS_CACHE: Tuple[float, List[Dict[str, Any]]] = (0.0, [])
 _EVENTS_FETCH_LOCK: Optional[asyncio.Lock] = None
 
 
+def prune_expired_caches(now: Optional[float] = None, force_events: bool = False) -> None:
+    """Очищает устаревшие записи кэша событий и каталога Polymarket для экономии RAM."""
+    global _GLOBAL_WEATHER_EVENTS_CACHE
+    ts_now = now if now is not None else datetime.now(timezone.utc).timestamp()
+
+    expired_keys = [k for k, (ts, _) in _MARKET_CACHE.items() if ts_now - ts >= MARKET_CACHE_TTL]
+    for k in expired_keys:
+        _MARKET_CACHE.pop(k, None)
+
+    ev_ts, ev_list = _GLOBAL_WEATHER_EVENTS_CACHE
+    if ev_list and (force_events or (ts_now - ev_ts >= 600.0)):
+        _GLOBAL_WEATHER_EVENTS_CACHE = (0.0, [])
+
+
 def get_proxy_connector() -> Optional[Any]:
     """Возвращает aiohttp connector с прокси только если PROXY_URL явно настроен."""
     import config
@@ -171,6 +185,8 @@ async def find_city_weather_event(icao: str, target_date: Optional[str] = None) 
     3. Точечный fallback по наиболее вероятным слагам при отсутствии в каталоге.
     """
     now = datetime.now(timezone.utc).timestamp()
+    if len(_MARKET_CACHE) > 30:
+        prune_expired_caches(now=now)
     cache_key = (icao, target_date or "")
     if cache_key in _MARKET_CACHE:
         ts, cached_event = _MARKET_CACHE[cache_key]
