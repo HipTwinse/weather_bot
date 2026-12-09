@@ -223,24 +223,32 @@ async def render_keepalive_loop() -> None:
 
     await asyncio.sleep(20)
     headers = {"User-Agent": "RenderKeepAlive/2.0 (24/7 Sentinel)"}
-    async with aiohttp.ClientSession(headers=headers) as session:
-        while True:
-            # 1. Пинг внешнего URL (для edge router Render)
-            try:
-                async with session.get(health_url, timeout=aiohttp.ClientTimeout(total=20)) as resp:
-                    logger.info(f"🏓 Self-Ping Render Keep-Alive: HTTP {resp.status}")
-            except Exception as e:
-                logger.warning(f"⚠️ Ошибка внешнего Self-Ping: {e}")
+    while True:
+        ext_failures = 0
+        async with aiohttp.ClientSession(headers=headers) as session:
+            while True:
+                # 1. Пинг внешнего URL (для edge router Render)
+                try:
+                    async with session.get(health_url, timeout=aiohttp.ClientTimeout(total=20)) as resp:
+                        logger.info(f"🏓 Self-Ping Render Keep-Alive: HTTP {resp.status}")
+                        ext_failures = 0
+                except Exception as e:
+                    ext_failures += 1
+                    logger.warning(f"⚠️ Ошибка внешнего Self-Ping ({ext_failures}/3): {e}")
 
-            # 2. Пинг локального сервера
-            try:
-                async with session.get(local_url, timeout=aiohttp.ClientTimeout(total=5)) as resp_local:
-                    if resp_local.status != 200:
-                        logger.warning(f"⚠️ Локальный healthz вернул HTTP {resp_local.status}")
-            except Exception:
-                pass
+                # 2. Пинг локального сервера
+                try:
+                    async with session.get(local_url, timeout=aiohttp.ClientTimeout(total=5)) as resp_local:
+                        if resp_local.status != 200:
+                            logger.warning(f"⚠️ Локальный healthz вернул HTTP {resp_local.status}")
+                except Exception:
+                    pass
 
-            await asyncio.sleep(120)  # 2 минуты
+                if ext_failures >= 3:
+                    logger.warning("🔄 Self-Ping: 3 сбоя подряд, пересоздаем HTTP-сессию...")
+                    break
+
+                await asyncio.sleep(120)  # 2 минуты
 
 
 async def auto_scanner_supervisor(bot: Bot) -> None:
@@ -268,13 +276,50 @@ async def auto_scanner_supervisor(bot: Bot) -> None:
             await asyncio.sleep(5)
 
 
-async def start_bot_with_retry(bot: Bot, dp: Dispatcher) -> None:
-    """Запускает опрос Telegram API и фоновый сканер с бесконечной защитой от сбоев сети."""
+def _create_bot() -> Bot:
+    """Создает свежий экземпляр Bot с новой сетевой сессией."""
+    session = AiohttpSession(proxy=config.PROXY_URL) if config.PROXY_URL else AiohttpSession()
+    return Bot(
+        token=config.BOT_TOKEN,
+        session=session,
+        default=DefaultBotProperties(parse_mode=ParseMode.HTML),
+    )
+
+
+async def _telegram_session_watchdog(bot: Bot, polling_task: asyncio.Task, restart_event: asyncio.Event) -> None:
+    """Проверяет живость соединения с Telegram API и сбрасывает зависшую сессию при 3 таймаутах подряд."""
+    fail_count = 0
+    await asyncio.sleep(60)
+    while not polling_task.done():
+        try:
+            await asyncio.wait_for(bot.get_me(), timeout=12.0)
+            fail_count = 0
+        except asyncio.CancelledError:
+            break
+        except Exception as e:
+            fail_count += 1
+            logger.warning(f"⚠️ Watchdog Telegram API ({fail_count}/3): {e}")
+            if fail_count >= 3:
+                logger.error("🩺 Watchdog: связь с Telegram залипла (3 сбоя подряд), перезапускаем сетевую сессию...")
+                restart_event.set()
+                polling_task.cancel()
+                break
+        await asyncio.sleep(90)
+
+
+async def start_bot_with_retry(dp: Dispatcher) -> None:
+    """Запускает опрос Telegram API и фоновый сканер с автоматическим пересозданием сессии при залипании."""
+    global _GLOBAL_BOT
     attempt = 0
     while True:
         attempt += 1
+        bot = _create_bot()
+        _GLOBAL_BOT = bot
         scanner_task = None
         keepalive_task = None
+        polling_task = None
+        watchdog_task = None
+        restart_event = asyncio.Event()
         try:
             logger.info(f"🔄 Подключение к Telegram API (попытка {attempt})...")
             await bot.delete_webhook(drop_pending_updates=True)
@@ -296,17 +341,26 @@ async def start_bot_with_retry(bot: Bot, dp: Dispatcher) -> None:
             keepalive_task = asyncio.create_task(render_keepalive_loop())
 
             logger.info("🚀 УСПЕШНО! Weather Alpha Engine v8.0 запущен и слушает команды.")
-            await dp.start_polling(bot)
+            polling_task = asyncio.create_task(dp.start_polling(bot, handle_signals=False))
+            watchdog_task = asyncio.create_task(_telegram_session_watchdog(bot, polling_task, restart_event))
+            await polling_task
             logger.warning("⚠️ dp.start_polling завершился, перезапуск сессии...")
+        except asyncio.CancelledError:
+            if not restart_event.is_set():
+                raise
+            logger.warning("⚠️ Сетевая сессия Telegram отменена watchdog-ом, пересоздаем подключение...")
         except Exception as error:
             logger.warning(f"⚠️ Сбой связи с Telegram API (попытка {attempt}): {error}")
         finally:
-            if scanner_task:
-                scanner_task.cancel()
-            if keepalive_task:
-                keepalive_task.cancel()
+            for t in (watchdog_task, polling_task, scanner_task, keepalive_task):
+                if t and not t.done():
+                    t.cancel()
+            try:
+                await bot.session.close()
+            except Exception:
+                pass
 
-        backoff = min(30.0, 3.0 * (1.3 ** min(attempt, 8)))
+        backoff = min(30.0, 3.0 * (1.3 ** min(attempt, 6)))
         await asyncio.sleep(backoff)
 
 
@@ -334,15 +388,7 @@ async def main() -> None:
     # 2. Запуск HTTP Health-Check сервера (Render)
     await run_health_check_server()
 
-    # 3. Настройка сетевой сессии и бота
-    session = AiohttpSession(proxy=config.PROXY_URL) if config.PROXY_URL else None
-    bot = Bot(
-        token=config.BOT_TOKEN,
-        session=session,
-        default=DefaultBotProperties(parse_mode=ParseMode.HTML),
-    )
-    global _GLOBAL_BOT
-    _GLOBAL_BOT = bot
+    # 3. Настройка диспетчера, маршрутов и запуск с автопереподключением
     dp = Dispatcher()
 
     # 4. Регистрация Rate Limiter и маршрутов
@@ -350,9 +396,13 @@ async def main() -> None:
     dp.include_router(router)
 
     try:
-        await start_bot_with_retry(bot, dp)
+        await start_bot_with_retry(dp)
     finally:
-        await bot.session.close()
+        if _GLOBAL_BOT is not None:
+            try:
+                await _GLOBAL_BOT.session.close()
+            except Exception:
+                pass
         logger.info("🛑 Сессия Telegram-бота закрыта.")
 
 

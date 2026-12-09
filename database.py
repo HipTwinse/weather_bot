@@ -760,9 +760,11 @@ def calculate_risk_managed_order_size(
         target_cost = min(target_cost, balance)
 
         shares = round(target_cost / (price_cents / 100.0), 2)
-        if shares < 5.0 and price_cents <= 20.0:
-            shares = 5.0
-            target_cost = round(shares * (price_cents / 100.0), 2)
+        if shares < 5.0:
+            min_5_cost = round(5.0 * (price_cents / 100.0), 2)
+            if balance >= min_5_cost:
+                shares = 5.0
+                target_cost = min_5_cost
 
         actual_risk_pct = round((target_cost / balance) * 100.0, 1)
         return {

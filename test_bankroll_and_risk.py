@@ -113,6 +113,18 @@ def test_micro_deposit_bootstrap_rule():
     assert res_too_small["allowed"] is False
     assert "ниже минимального биржевого ордера" in res_too_small["reason"]
 
+    # 4. Баланс $2.92 при цене 35¢ -> дотяжка до минимальных 5 контрактов ($1.75)
+    res_micro_5 = calculate_risk_managed_order_size(
+        balance=2.92,
+        conf_score=85,
+        price_cents=35.0,
+        max_portfolio_exposure_pct=0.50,
+        open_positions_allocated_usd=0.0
+    )
+    assert res_micro_5["allowed"] is True
+    assert res_micro_5["shares"] == 5.0
+    assert res_micro_5["cost_usd"] == 1.75
+
     # 4. Если баланс перешагнул $5.00 ($5.50) -> автоматически включается стандартный риск-менеджмент
     res_standard = calculate_risk_managed_order_size(
         balance=5.50,
