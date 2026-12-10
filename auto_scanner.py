@@ -2205,12 +2205,18 @@ async def check_and_execute_auto_buy(
 
             # 1. Реальная сделка на Polymarket CLOB
             if mode == "REAL" and is_top_pick and has_pk and is_ai_approved:
+                buy_max_price = min(0.66, (cand["price_cents"] + 4.0) / 100.0)
+                min_5_with_slippage = round(5.0 * buy_max_price, 2)
+                exec_amount_usd = trade_cost
+                if exec_amount_usd < min_5_with_slippage and free_cash >= min_5_with_slippage:
+                    exec_amount_usd = min_5_with_slippage
+
                 success, order_id, resp = await asyncio.to_thread(
                     execute_market_buy,
                     wallet["private_key"],
                     cand["token_id"],
-                    amount_usd=trade_cost,
-                    max_price=min(0.66, (cand["price_cents"] + 4.0) / 100.0),
+                    amount_usd=exec_amount_usd,
+                    max_price=buy_max_price,
                     proxy_address=proxy_addr,
                     signature_type=sig_type,
                 )
