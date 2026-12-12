@@ -1040,18 +1040,19 @@ async def sync_user_polymarket_positions(user_id: int) -> int:
     if not proxy_addr:
         return 0
 
-    url = f"https://data-api.polymarket.com/positions?user={proxy_addr}"
+    url = f"https://data-api.polymarket.com/v2/positions?user={proxy_addr}&limit=500"
     synced_count = 0
 
     try:
         from polymarket_service import get_proxy_connector
         connector = get_proxy_connector()
         async with aiohttp.ClientSession(connector=connector) as session:
-            async with session.get(url, timeout=aiohttp.ClientTimeout(total=6)) as resp:
+            async with session.get(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=aiohttp.ClientTimeout(total=6)) as resp:
                 if resp.status != 200:
                     return 0
-                positions_data = await resp.json()
+                payload = await resp.json()
 
+        positions_data = payload.get("data", []) if isinstance(payload, dict) else (payload if isinstance(payload, list) else None)
         if not isinstance(positions_data, list):
             return 0
 
@@ -1059,8 +1060,10 @@ async def sync_user_polymarket_positions(user_id: int) -> int:
 
         for item in positions_data:
             title = item.get("title", "")
-            size = float(item.get("size") or 0.0)
-            redeemable = item.get("redeemable", False)
+            raw_size = item.get("current_size") if item.get("current_size") is not None else (item.get("size") or 0.0)
+            size = float(raw_size or 0.0)
+            status_str = str(item.get("status") or "").upper()
+            redeemable = bool(item.get("redeemable", False)) or status_str in ("REDEEMABLE", "CLOSED")
 
             # Пропускаем уже закрытые рынки или нулевые балансы
             if redeemable or size <= 0 or "highest temperature" not in title.lower():
@@ -1075,9 +1078,10 @@ async def sync_user_polymarket_positions(user_id: int) -> int:
                 continue
             outcomes_str = f"{m_temp.group(1)}°C"
 
-            target_date = item.get("endDate") or datetime.now().strftime("%Y-%m-%d")
-            entry_price = round(float(item.get("avgPrice") or 0.0) * 100.0, 1)
-            token_id = str(item.get("asset") or "")
+            target_date = item.get("end_date") or item.get("endDate") or datetime.now().strftime("%Y-%m-%d")
+            raw_avg_price = item.get("avg_price") if item.get("avg_price") is not None else (item.get("avgPrice") or 0.0)
+            entry_price = round(float(raw_avg_price or 0.0) * 100.0, 1)
+            token_id = str(item.get("token_id") or item.get("asset") or "")
 
             # Проверяем, есть ли уже такая активная сделка в базе или она была закрыта сегодня
             matching_pos = next(

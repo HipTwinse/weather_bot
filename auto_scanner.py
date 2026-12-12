@@ -2887,189 +2887,197 @@ async def run_auto_scanner(bot: Bot) -> None:
             pass
 
     # Запускаем непрерывный высокочастотный мониторинг позиций (каждые 15 сек при наличии сделок)
-    asyncio.create_task(run_position_monitor(bot))
+    monitor_task = asyncio.create_task(run_position_monitor(bot))
 
     slot_retry_count = 0
-    while True:
-        try:
-            now_khv = datetime.now(KHV_TZ)
+    try:
+        while True:
+            try:
+                now_khv = datetime.now(KHV_TZ)
 
-            # 1. Определяем текущий непрерывный 30-минутный слот (:07 или :37)
-            current_checkpoint_slot = get_current_digest_slot(now_khv)
+                # 1. Определяем текущий непрерывный 30-минутный слот (:07 или :37)
+                current_checkpoint_slot = get_current_digest_slot(now_khv)
 
-            # 2. Если слот активен И дайджест для этого слота еще не отправлялся — отправляем!
-            if current_checkpoint_slot and current_checkpoint_slot != _LAST_SENT_SLOT:
-                today_khv_str = now_khv.strftime("%Y-%m-%d")
+                # 2. Если слот активен И дайджест для этого слота еще не отправлялся — отправляем!
+                if current_checkpoint_slot and current_checkpoint_slot != _LAST_SENT_SLOT:
+                    today_khv_str = now_khv.strftime("%Y-%m-%d")
 
-                # Утренний базовый пост отправляется на первом слоте 10:00 ХБР (10:07)
-                is_morning_base = False
-                if now_khv.hour == 10 and current_checkpoint_slot.endswith(":07") and _LAST_MORNING_DIGEST_DATE != today_khv_str:
-                    is_morning_base = True
-                    _LAST_MORNING_DIGEST_DATE = today_khv_str
-                    logger.info("🌅 Формирование утреннего базового прогноза (10:07 ХБР)...")
-                else:
-                    logger.info(f"🔄 Сбор планового METAR-обновления ({current_checkpoint_slot} ХБР)...")
+                    # Утренний базовый пост отправляется на первом слоте 10:00 ХБР (10:07)
+                    is_morning_base = False
+                    if now_khv.hour == 10 and current_checkpoint_slot.endswith(":07") and _LAST_MORNING_DIGEST_DATE != today_khv_str:
+                        is_morning_base = True
+                        _LAST_MORNING_DIGEST_DATE = today_khv_str
+                        logger.info("🌅 Формирование утреннего базового прогноза (10:07 ХБР)...")
+                    else:
+                        logger.info(f"🔄 Сбор планового METAR-обновления ({current_checkpoint_slot} ХБР)...")
 
-                # Предварительный прогрев общего каталога Polymarket ОДНИМ запросом для всех городов
-                try:
-                    from polymarket_service import get_all_active_weather_events
-                    await asyncio.wait_for(get_all_active_weather_events(), timeout=6.0)
-                except Exception as e_pw:
-                    logger.debug(f"Предварительный прогрев каталога Polymarket: {e_pw}")
-
-                # Параллельный сбор метрик городов с отказоустойчивой защитой
-                async def fetch_city_safe(c_icao: str) -> Optional[Dict[str, Any]]:
+                    # Предварительный прогрев общего каталога Polymarket ОДНИМ запросом для всех городов
                     try:
-                        return await asyncio.wait_for(collect_city_metrics(c_icao), timeout=35.0)
-                    except asyncio.TimeoutError:
-                        logger.warning(f"⏱️ Таймаут (35 сек) при сборе метрик для {c_icao}, формируем резервную сводку...")
-                        cached_f = _FORECAST_CACHE.get(c_icao, {}).get("data", {})
-                        cached_n = _NOAA_CACHE.get(c_icao, {}).get("data", {})
-                        metar = cached_n.get("metar", {})
-                        temp_c = metar.get("temp_c")
-                        airport = resolve_airport(c_icao) or {}
-                        tz_n = airport.get("timezone", "UTC")
+                        from polymarket_service import get_all_active_weather_events
+                        await asyncio.wait_for(get_all_active_weather_events(), timeout=6.0)
+                    except Exception as e_pw:
+                        logger.debug(f"Предварительный прогрев каталога Polymarket: {e_pw}")
+
+                    # Параллельный сбор метрик городов с отказоустойчивой защитой
+                    async def fetch_city_safe(c_icao: str) -> Optional[Dict[str, Any]]:
                         try:
-                            l_tz = zoneinfo.ZoneInfo(tz_n)
-                        except Exception:
-                            l_tz = zoneinfo.ZoneInfo("UTC")
-                        l_dt = datetime.now(l_tz)
-                        city_label = ALL_RADAR_CITIES_MAP.get(c_icao) or TARGET_CITIES.get(c_icao, f"Локация {c_icao}")
-                        return {
-                            "icao": c_icao,
-                            "city_name": city_label,
-                            "local_dt": l_dt,
-                            "temp_c": temp_c if temp_c is not None else 20.0,
-                            "raw_metar": metar.get("raw", ""),
-                            "models_max": {},
-                            "rate_str": "Н/Д",
-                            "rate_val": 0.0,
-                            "rem_hours_str": "Н/Д",
-                            "physics_note": "• Сводка сформирована из резервного кэша",
-                            "peak_str": f"{temp_c:.1f}°C" if temp_c is not None else "Н/Д",
-                            "avg_peak": temp_c if temp_c is not None else 20.0,
-                            "orderbook": [],
-                            "event": None,
-                        }
-                    except Exception as c_err:
-                        logger.error(f"⚠️ Ошибка при сборе метрик для {c_icao}: {c_err}")
-                        return None
+                            return await asyncio.wait_for(collect_city_metrics(c_icao), timeout=35.0)
+                        except asyncio.TimeoutError:
+                            logger.warning(f"⏱️ Таймаут (35 сек) при сборе метрик для {c_icao}, формируем резервную сводку...")
+                            cached_f = _FORECAST_CACHE.get(c_icao, {}).get("data", {})
+                            cached_n = _NOAA_CACHE.get(c_icao, {}).get("data", {})
+                            metar = cached_n.get("metar", {})
+                            temp_c = metar.get("temp_c")
+                            airport = resolve_airport(c_icao) or {}
+                            tz_n = airport.get("timezone", "UTC")
+                            try:
+                                l_tz = zoneinfo.ZoneInfo(tz_n)
+                            except Exception:
+                                l_tz = zoneinfo.ZoneInfo("UTC")
+                            l_dt = datetime.now(l_tz)
+                            city_label = ALL_RADAR_CITIES_MAP.get(c_icao) or TARGET_CITIES.get(c_icao, f"Локация {c_icao}")
+                            return {
+                                "icao": c_icao,
+                                "city_name": city_label,
+                                "local_dt": l_dt,
+                                "temp_c": temp_c if temp_c is not None else 20.0,
+                                "raw_metar": metar.get("raw", ""),
+                                "models_max": {},
+                                "rate_str": "Н/Д",
+                                "rate_val": 0.0,
+                                "rem_hours_str": "Н/Д",
+                                "physics_note": "• Сводка сформирована из резервного кэша",
+                                "peak_str": f"{temp_c:.1f}°C" if temp_c is not None else "Н/Д",
+                                "avg_peak": temp_c if temp_c is not None else 20.0,
+                                "orderbook": [],
+                                "event": None,
+                            }
+                        except Exception as c_err:
+                            logger.error(f"⚠️ Ошибка при сборе метрик для {c_icao}: {c_err}")
+                            return None
 
-                fetch_results = await asyncio.gather(*(fetch_city_safe(c_icao) for c_icao in TARGET_CITIES.keys()))
-                cities_metrics = [cm for cm in fetch_results if cm]
+                    fetch_results = await asyncio.gather(*(fetch_city_safe(c_icao) for c_icao in TARGET_CITIES.keys()))
+                    cities_metrics = [cm for cm in fetch_results if cm]
 
-                for cm in cities_metrics:
-                    cm_icao = cm.get("icao", "")
+                    for cm in cities_metrics:
+                        cm_icao = cm.get("icao", "")
+                        try:
+                            from database import record_city_dynamics
+                            cm_dt = cm.get("local_dt")
+                            if cm_dt and cm.get("temp_c") is not None:
+                                record_city_dynamics(
+                                    target_date=today_khv_str,
+                                    time_str=cm_dt.strftime("%H:%M LT"),
+                                    icao=cm_icao,
+                                    temp_c=cm.get("temp_c"),
+                                    rate_str=cm.get("rate_str", ""),
+                                    rate_val=cm.get("rate_val", 0.0),
+                                    peak_str=cm.get("peak_str", ""),
+                                    raw_metar=cm.get("raw_metar", ""),
+                                )
+                        except Exception as dyn_err:
+                            logger.debug(f"Не удалось записать срез {cm_icao} в city_daily_dynamics: {dyn_err}")
+
+                        try:
+                            from gemini_analyzer import daily_tracker
+                            cm_dt = cm.get("local_dt")
+                            if cm_dt:
+                                cm_date = cm_dt.strftime("%Y-%m-%d")
+                                daily_tracker.record(
+                                    0,
+                                    cm_icao,
+                                    cm_date,
+                                    {
+                                        "timestamp": time.time(),
+                                        "time_str": cm_dt.strftime("%H:%M LT"),
+                                        "target_date": cm_date,
+                                        "temp_c": cm.get("temp_c"),
+                                        "raw_metar": cm.get("raw_metar", ""),
+                                        "rate_str": cm.get("rate_str", "Н/Д"),
+                                        "rate_val": cm.get("rate_val", 0.0),
+                                        "rem_hours_str": cm.get("rem_hours_str", "Н/Д"),
+                                        "orderbook": cm.get("orderbook", []),
+                                        "user_position": None,
+                                    },
+                                )
+                        except Exception as trk_err:
+                            logger.debug(f"Не удалось зафиксировать срез в daily_tracker: {trk_err}")
+
+                    # Отправка дайджеста с расширенной защитой по таймауту (120 сек)
+                    digest_sent = False
                     try:
-                        from database import record_city_dynamics
-                        cm_dt = cm.get("local_dt")
-                        if cm_dt and cm.get("temp_c") is not None:
-                            record_city_dynamics(
-                                target_date=today_khv_str,
-                                time_str=cm_dt.strftime("%H:%M LT"),
-                                icao=cm_icao,
-                                temp_c=cm.get("temp_c"),
-                                rate_str=cm.get("rate_str", ""),
-                                rate_val=cm.get("rate_val", 0.0),
-                                peak_str=cm.get("peak_str", ""),
-                                raw_metar=cm.get("raw_metar", ""),
-                            )
-                    except Exception as dyn_err:
-                        logger.debug(f"Не удалось записать срез {cm_icao} в city_daily_dynamics: {dyn_err}")
-
-                    try:
-                        from gemini_analyzer import daily_tracker
-                        cm_dt = cm.get("local_dt")
-                        if cm_dt:
-                            cm_date = cm_dt.strftime("%Y-%m-%d")
-                            daily_tracker.record(
-                                0,
-                                cm_icao,
-                                cm_date,
-                                {
-                                    "timestamp": time.time(),
-                                    "time_str": cm_dt.strftime("%H:%M LT"),
-                                    "target_date": cm_date,
-                                    "temp_c": cm.get("temp_c"),
-                                    "raw_metar": cm.get("raw_metar", ""),
-                                    "rate_str": cm.get("rate_str", "Н/Д"),
-                                    "rate_val": cm.get("rate_val", 0.0),
-                                    "rem_hours_str": cm.get("rem_hours_str", "Н/Д"),
-                                    "orderbook": cm.get("orderbook", []),
-                                    "user_position": None,
-                                },
-                            )
-                    except Exception as trk_err:
-                        logger.debug(f"Не удалось зафиксировать срез в daily_tracker: {trk_err}")
-
-                # Отправка дайджеста с расширенной защитой по таймауту (120 сек)
-                digest_sent = False
-                try:
-                    digest_sent = await asyncio.wait_for(
-                        send_consolidated_digest(bot, cities_metrics, is_morning_base, now_khv),
-                        timeout=120.0,
-                    )
-                except asyncio.TimeoutError:
-                    logger.error(f"⏱️ Таймаут (120 сек) при отправке дайджеста ({current_checkpoint_slot} ХБР).")
-                except Exception as digest_err:
-                    logger.error(f"⚠️ Ошибка отправки дайджеста ({current_checkpoint_slot} ХБР): {digest_err}", exc_info=True)
-
-                if digest_sent:
-                    # Защита от повторной отправки в этом же слоте + фиксация в хранилище
-                    slot_retry_count = 0
-                    _LAST_SENT_SLOT = current_checkpoint_slot
-                    try:
-                        set_bot_state("last_sent_digest_slot", current_checkpoint_slot)
-                    except Exception:
-                        pass
-                    logger.info(f"✅ Цикл дайджеста {current_checkpoint_slot} ХБР успешно доставлен.")
-                else:
-                    slot_retry_count += 1
-                    logger.warning(
-                        f"⚠️ Дайджест {current_checkpoint_slot} ХБР не был доставлен (попытка {slot_retry_count}/4)."
-                    )
-                    if slot_retry_count >= 4:
-                        logger.error(
-                            f"❌ Дайджест {current_checkpoint_slot} ХБР пропущен после {slot_retry_count} неудачных попыток. "
-                            "Фиксируем слот для перехода к следующему циклу."
+                        digest_sent = await asyncio.wait_for(
+                            send_consolidated_digest(bot, cities_metrics, is_morning_base, now_khv),
+                            timeout=120.0,
                         )
+                    except asyncio.TimeoutError:
+                        logger.error(f"⏱️ Таймаут (120 сек) при отправке дайджеста ({current_checkpoint_slot} ХБР).")
+                    except Exception as digest_err:
+                        logger.error(f"⚠️ Ошибка отправки дайджеста ({current_checkpoint_slot} ХБР): {digest_err}", exc_info=True)
+
+                    if digest_sent:
+                        # Защита от повторной отправки в этом же слоте + фиксация в хранилище
+                        slot_retry_count = 0
                         _LAST_SENT_SLOT = current_checkpoint_slot
                         try:
                             set_bot_state("last_sent_digest_slot", current_checkpoint_slot)
                         except Exception:
                             pass
-                        slot_retry_count = 0
+                        logger.info(f"✅ Цикл дайджеста {current_checkpoint_slot} ХБР успешно доставлен.")
+                    else:
+                        slot_retry_count += 1
+                        logger.warning(
+                            f"⚠️ Дайджест {current_checkpoint_slot} ХБР не был доставлен (попытка {slot_retry_count}/4)."
+                        )
+                        if slot_retry_count >= 4:
+                            logger.error(
+                                f"❌ Дайджест {current_checkpoint_slot} ХБР пропущен после {slot_retry_count} неудачных попыток. "
+                                "Фиксируем слот для перехода к следующему циклу."
+                            )
+                            _LAST_SENT_SLOT = current_checkpoint_slot
+                            try:
+                                set_bot_state("last_sent_digest_slot", current_checkpoint_slot)
+                            except Exception:
+                                pass
+                            slot_retry_count = 0
 
-                # 3. Единый суточный аудиторский отчет за 24 часа (Европа + США + Азия) в 23:37 ХБР
-                if now_khv.hour == 23 and _LAST_AUDIT_REPORT_DATE != today_khv_str:
-                    _LAST_AUDIT_REPORT_DATE = today_khv_str
-                    logger.info("🌙 Формирование и отправка единого суточного аудиторского отчета (23:37 ХБР)...")
-                    try:
-                        await send_daily_audit_report(bot, today_khv_str)
-                        set_bot_state("last_audit_report_date", today_khv_str)
-                    except Exception as audit_err:
-                        logger.error(f"Ошибка отправки единого суточного отчета: {audit_err}", exc_info=True)
+                    # 3. Единый суточный аудиторский отчет за 24 часа (Европа + США + Азия) в 23:37 ХБР
+                    if now_khv.hour == 23 and _LAST_AUDIT_REPORT_DATE != today_khv_str:
+                        _LAST_AUDIT_REPORT_DATE = today_khv_str
+                        logger.info("🌙 Формирование и отправка единого суточного аудиторского отчета (23:37 ХБР)...")
+                        try:
+                            await send_daily_audit_report(bot, today_khv_str)
+                            set_bot_state("last_audit_report_date", today_khv_str)
+                        except Exception as audit_err:
+                            logger.error(f"Ошибка отправки единого суточного отчета: {audit_err}", exc_info=True)
 
-            # 4. Расчет точного сна: если дайджест успешно доставлен — спим до следующего слота, иначе быстрый повтор через 15 сек
-            if not current_checkpoint_slot or current_checkpoint_slot == _LAST_SENT_SLOT:
-                _cleanup_memory_after_cycle()
-                now_after = datetime.now(KHV_TZ)
-                sleep_secs, next_target, next_slot_str = get_next_sleep_seconds(now_after)
-                logger.info(
-                    f"⏳ Следующий плановый дайджест в {next_target.strftime('%H:%M:%S')} ХБР "
-                    f"(сон: {int(sleep_secs)} сек / {sleep_secs/60:.1f} мин)."
-                )
-                await asyncio.sleep(sleep_secs)
-            else:
-                logger.warning(f"⚠️ Дайджест {current_checkpoint_slot} ХБР требует повторной попытки. Пауза 15 сек...")
+                # 4. Расчет точного сна: если дайджест успешно доставлен — спим до следующего слота, иначе быстрый повтор через 15 сек
+                if not current_checkpoint_slot or current_checkpoint_slot == _LAST_SENT_SLOT:
+                    _cleanup_memory_after_cycle()
+                    now_after = datetime.now(KHV_TZ)
+                    sleep_secs, next_target, next_slot_str = get_next_sleep_seconds(now_after)
+                    logger.info(
+                        f"⏳ Следующий плановый дайджест в {next_target.strftime('%H:%M:%S')} ХБР "
+                        f"(сон: {int(sleep_secs)} сек / {sleep_secs/60:.1f} мин)."
+                    )
+                    await asyncio.sleep(sleep_secs)
+                else:
+                    logger.warning(f"⚠️ Дайджест {current_checkpoint_slot} ХБР требует повторной попытки. Пауза 15 сек...")
+                    await asyncio.sleep(15)
+
+            except asyncio.CancelledError:
+                logger.info("🛑 Автосканер остановлен.")
+                break
+            except Exception as loop_err:
+                logger.error(f"⚠️ Сбой в основном цикле автосканера: {loop_err}", exc_info=True)
+                if current_checkpoint_slot:
+                    _LAST_SENT_SLOT = current_checkpoint_slot
                 await asyncio.sleep(15)
 
-        except asyncio.CancelledError:
-            logger.info("🛑 Автосканер остановлен.")
-            break
-        except Exception as loop_err:
-            logger.error(f"⚠️ Сбой в основном цикле автосканера: {loop_err}", exc_info=True)
-            if current_checkpoint_slot:
-                _LAST_SENT_SLOT = current_checkpoint_slot
-            await asyncio.sleep(15)
-
+    finally:
+        if monitor_task and not monitor_task.done():
+            monitor_task.cancel()
+            try:
+                await monitor_task
+            except (asyncio.CancelledError, Exception):
+                pass

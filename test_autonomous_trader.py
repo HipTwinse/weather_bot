@@ -177,26 +177,32 @@ def test_wallet_sync_upgrades_paper_to_real():
     assert len(real_pos) == 0
     assert len(paper_pos) == 1
 
-    # Симулируем ответ от data-api.polymarket.com, будто на кошельке обнаружена купленная позиция
-    fake_positions = [
-        {
-            "title": "Will London highest temperature be 20°C on October 12?",
-            "size": 5.0,
-            "redeemable": False,
-            "endDate": "2026-10-12",
-            "avgPrice": 0.32,
-            "asset": "tok_mock_20",
-        }
-    ]
+    # Симулируем ответ от data-api.polymarket.com/v2/positions, будто на кошельке обнаружена купленная позиция
+    fake_v2_payload = {
+        "data": [
+            {
+                "title": "Will London highest temperature be 20°C on October 12?",
+                "current_size": 5.0,
+                "redeemable": False,
+                "status": "OPEN",
+                "end_date": "2026-10-12",
+                "avg_price": 0.32,
+                "token_id": "tok_mock_20",
+            }
+        ],
+        "pagination": {"limit": 500, "offset": 0, "has_more": False, "next_cursor": None},
+    }
 
     async def run_sync():
         with mock.patch("aiohttp.ClientSession.get") as mock_get:
             mock_resp = mock.AsyncMock()
             mock_resp.status = 200
-            mock_resp.json = mock.AsyncMock(return_value=fake_positions)
+            mock_resp.json = mock.AsyncMock(return_value=fake_v2_payload)
             mock_get.return_value.__aenter__.return_value = mock_resp
 
             await sync_user_polymarket_positions(test_uid)
+            called_url = mock_get.call_args[0][0]
+            assert "/v2/positions" in called_url
 
     asyncio.run(run_sync())
 
@@ -213,3 +219,77 @@ def test_wallet_sync_upgrades_paper_to_real():
     with sqlite3.connect(DB_PATH) as conn:
         conn.cursor().execute("DELETE FROM user_positions WHERE user_id = ?", (test_uid,))
         conn.commit()
+
+
+def test_query_onchain_token_balance_v2_fallback():
+    from clob_trader import query_onchain_token_balance
+
+    fake_resp = mock.MagicMock()
+    fake_resp.status_code = 200
+    fake_resp.json.return_value = {
+        "data": [{"token_id": "12345", "current_size": 7.25}],
+        "pagination": {"limit": 500, "offset": 0, "has_more": False, "next_cursor": None},
+    }
+
+    with mock.patch("clob_trader.requests.post", side_effect=RuntimeError("rpc down")), \
+         mock.patch("clob_trader.requests.get", return_value=fake_resp) as mock_get:
+        bal = query_onchain_token_balance("0x1111111111111111111111111111111111111111", "12345")
+
+    assert bal == 7.25
+    assert "/v2/positions" in mock_get.call_args[0][0]
+
+
+def test_auto_scanner_supervisor_and_monitor_cancellation():
+    import auto_scanner
+    import main
+
+    async def scenario():
+        # 1. Отмена auto_scanner_supervisor должна отменять вложенную задачу run_auto_scanner
+        scanner_started = asyncio.Event()
+        scanner_cancelled = False
+
+        async def fake_scanner(_bot):
+            nonlocal scanner_cancelled
+            scanner_started.set()
+            try:
+                await asyncio.get_running_loop().create_future()
+            except asyncio.CancelledError:
+                scanner_cancelled = True
+                raise
+
+        with mock.patch.object(main, "run_auto_scanner", side_effect=fake_scanner):
+            sup_task = asyncio.create_task(main.auto_scanner_supervisor(mock.MagicMock()))
+            await asyncio.wait_for(scanner_started.wait(), timeout=2.0)
+            sup_task.cancel()
+            await asyncio.wait_for(sup_task, timeout=2.0)
+
+        assert scanner_cancelled is True
+
+        # 2. Отмена run_auto_scanner должна отменять дочернюю задачу run_position_monitor
+        monitor_started = asyncio.Event()
+        monitor_cancelled = False
+
+        async def fake_monitor(_bot):
+            nonlocal monitor_cancelled
+            monitor_started.set()
+            try:
+                await asyncio.get_running_loop().create_future()
+            except asyncio.CancelledError:
+                monitor_cancelled = True
+                raise
+
+        with mock.patch.object(auto_scanner, "run_position_monitor", side_effect=fake_monitor), \
+             mock.patch.object(auto_scanner, "get_current_digest_slot", return_value=None), \
+             mock.patch.object(auto_scanner, "get_next_sleep_seconds", return_value=(60.0, datetime.now(), "13:07")):
+            run_task = asyncio.create_task(auto_scanner.run_auto_scanner(mock.MagicMock()))
+            await asyncio.wait_for(monitor_started.wait(), timeout=2.0)
+            await asyncio.sleep(0.05)
+            run_task.cancel()
+            try:
+                await asyncio.wait_for(run_task, timeout=2.0)
+            except asyncio.CancelledError:
+                pass
+
+        assert monitor_cancelled is True
+
+    asyncio.run(scenario())

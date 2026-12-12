@@ -231,15 +231,18 @@ def query_onchain_token_balance(wallet_address: str, token_id: str) -> float:
     except Exception as e:
         logger.debug(f"Ончейн запрос баланса токена {token_id} завершился с ошибкой: {e}")
 
-    # Fallback на Polymarket Data API
+    # Fallback на Polymarket Data API v2
     try:
-        url = f"https://data-api.polymarket.com/positions?user={wallet_address.lower()}"
-        r = requests.get(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=3)
+        url = f"https://data-api.polymarket.com/v2/positions?user={wallet_address.lower()}&limit=500"
+        r = requests.get(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=4)
         if r.status_code == 200:
-            positions = r.json()
+            payload = r.json()
+            positions = payload.get("data", []) if isinstance(payload, dict) else (payload if isinstance(payload, list) else [])
             for p in positions:
-                if str(p.get("asset")) == str(token_id):
-                    return round(float(p.get("size", 0.0)), 4)
+                p_token = p.get("token_id") or p.get("asset")
+                if str(p_token) == str(token_id):
+                    raw_size = p.get("current_size") if p.get("current_size") is not None else p.get("size", 0.0)
+                    return round(float(raw_size or 0.0), 4)
     except Exception:
         pass
 

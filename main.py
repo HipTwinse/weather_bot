@@ -261,13 +261,26 @@ async def auto_scanner_supervisor(bot: Bot) -> None:
     global _SUPERVISOR_RESTARTS
     logger.info("🛡️ Супервизор фонового автосканера запущен.")
     while True:
+        task = None
         try:
             task = asyncio.create_task(run_auto_scanner(bot))
             await task
         except asyncio.CancelledError:
+            if task and not task.done():
+                task.cancel()
+                try:
+                    await task
+                except (asyncio.CancelledError, Exception):
+                    pass
             logger.info("🛑 Супервизор автосканера штатно остановлен.")
             break
         except Exception as e:
+            if task and not task.done():
+                task.cancel()
+                try:
+                    await task
+                except (asyncio.CancelledError, Exception):
+                    pass
             _SUPERVISOR_RESTARTS += 1
             logger.error(
                 f"💥 Фоновый автосканер непредвиденно завершил работу: {e}. Перезапуск через 5 сек...",
@@ -352,9 +365,17 @@ async def start_bot_with_retry(dp: Dispatcher) -> None:
         except Exception as error:
             logger.warning(f"⚠️ Сбой связи с Telegram API (попытка {attempt}): {error}")
         finally:
-            for t in (watchdog_task, polling_task, scanner_task, keepalive_task):
-                if t and not t.done():
-                    t.cancel()
+            tasks_to_stop = [
+                t for t in (watchdog_task, polling_task, scanner_task, keepalive_task)
+                if t and not t.done()
+            ]
+            for t in tasks_to_stop:
+                t.cancel()
+            if tasks_to_stop:
+                try:
+                    await asyncio.wait_for(asyncio.gather(*tasks_to_stop, return_exceptions=True), timeout=10.0)
+                except Exception:
+                    pass
             try:
                 await bot.session.close()
             except Exception:
