@@ -54,7 +54,14 @@ def ensure_clob_proxy():
     global _PROXY_SETUP_DONE
     if _PROXY_SETUP_DONE or _PROXY_DISABLED_BY_FALLBACK:
         return
-    raw_proxy = os.getenv("POLYMARKET_PROXY", "").strip() or os.getenv("CLOB_PROXY", "").strip() or DEFAULT_CLOB_PROXY
+    wg_proxy = ""
+    try:
+        from wg_tunnel import ensure_wg_socks_proxy
+        wg_proxy = ensure_wg_socks_proxy()
+    except Exception as e_wg:
+        logger.debug(f"WireGuard-туннель не активирован: {e_wg}")
+
+    raw_proxy = wg_proxy or os.getenv("POLYMARKET_PROXY", "").strip() or os.getenv("CLOB_PROXY", "").strip() or DEFAULT_CLOB_PROXY
     if not raw_proxy:
         _PROXY_SETUP_DONE = True
         return
@@ -98,7 +105,9 @@ def check_clob_connectivity(force: bool = False) -> Dict[str, Any]:
 
     ensure_clob_proxy()
     via_proxy = (not _PROXY_DISABLED_BY_FALLBACK) and bool(
-        os.getenv("POLYMARKET_PROXY", "").strip() or os.getenv("CLOB_PROXY", "").strip()
+        os.getenv("WG_CONFIG", "").strip()
+        or os.getenv("POLYMARKET_PROXY", "").strip()
+        or os.getenv("CLOB_PROXY", "").strip()
     )
     result: Dict[str, Any] = {
         "via_proxy": via_proxy,
@@ -121,7 +130,7 @@ def check_clob_connectivity(force: bool = False) -> Dict[str, Any]:
     def _run_checks(client_obj: Any) -> None:
         errors = []
         headers = {"User-Agent": "Mozilla/5.0"}
-        req_timeout = httpx.Timeout(5.0)
+        req_timeout = httpx.Timeout(10.0)
         try:
             g_resp = client_obj.get("https://polymarket.com/api/geoblock", headers=headers, timeout=req_timeout)
             if g_resp.status_code == 200:
