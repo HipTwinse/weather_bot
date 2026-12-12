@@ -293,3 +293,15 @@ def test_auto_scanner_supervisor_and_monitor_cancellation():
         assert monitor_cancelled is True
 
     asyncio.run(scenario())
+
+
+def test_clob_proxy_disabled_by_default():
+    import clob_trader
+
+    assert clob_trader.DEFAULT_CLOB_PROXY == ""
+    with mock.patch.dict(os.environ, {}, clear=False):
+        os.environ.pop("POLYMARKET_PROXY", None)
+        os.environ.pop("CLOB_PROXY", None)
+        clob_trader._PROXY_SETUP_DONE = False
+        clob_trader.ensure_clob_proxy()
+        assert clob_trader._PROXY_SETUP_DONE is True

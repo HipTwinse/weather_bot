@@ -26,18 +26,20 @@ logger = logging.getLogger("ClobTrader")
 POLYMARKET_CLOB_HOST = "https://clob.polymarket.com"
 POLYGON_CHAIN_ID = 137
 
-# Поддержка выделенного прокси для обхода геоблокировок Polymarket (Испания / Мадрид)
-DEFAULT_CLOB_PROXY = "socks5://ukaylydq:qatbdzk3txyb@64.137.96.74:6641"
+# Опциональный выделенный прокси для обхода геоблокировок Polymarket (задается только через ENV)
+DEFAULT_CLOB_PROXY = ""
 _PROXY_SETUP_DONE = False
+_CLOB_CONN_CACHE: Dict[str, Any] = {"ts": 0.0, "data": None}
 
 
 def ensure_clob_proxy():
-    """Гарантирует подключение прокси перед любым обращением к Polymarket CLOB."""
+    """Гарантирует подключение прокси, если он явно задан в переменных окружения."""
     global _PROXY_SETUP_DONE
     if _PROXY_SETUP_DONE:
         return
     raw_proxy = os.getenv("POLYMARKET_PROXY", "").strip() or os.getenv("CLOB_PROXY", "").strip() or DEFAULT_CLOB_PROXY
     if not raw_proxy:
+        _PROXY_SETUP_DONE = True
         return
     proxy_url = ""
     parts = raw_proxy.split(":")
@@ -68,6 +70,68 @@ def ensure_clob_proxy():
 
 # Инициализируем при загрузке модуля
 ensure_clob_proxy()
+
+
+def check_clob_connectivity(force: bool = False) -> Dict[str, Any]:
+    """Проверяет доступность Polymarket CLOB и статус геоблока с кэшем на 15 минут."""
+    now = time.time()
+    cached = _CLOB_CONN_CACHE.get("data")
+    if not force and cached is not None and (now - float(_CLOB_CONN_CACHE.get("ts", 0.0))) < 900.0:
+        return dict(cached)
+
+    ensure_clob_proxy()
+    via_proxy = bool(os.getenv("POLYMARKET_PROXY", "").strip() or os.getenv("CLOB_PROXY", "").strip())
+    result: Dict[str, Any] = {
+        "via_proxy": via_proxy,
+        "clob_ok": False,
+        "geoblocked": None,
+        "country": "",
+        "region": "",
+        "error": "",
+    }
+
+    import httpx
+    shared_client = None
+    try:
+        from py_clob_client_v2.http_helpers import helpers as _clob_helpers
+        shared_client = getattr(_clob_helpers, "_http_client", None)
+    except Exception:
+        shared_client = None
+
+    def _run_checks(client_obj: Any) -> None:
+        errors = []
+        try:
+            g_resp = client_obj.get("https://polymarket.com/api/geoblock", timeout=6.0)
+            if g_resp.status_code == 200:
+                g_data = g_resp.json()
+                result["geoblocked"] = bool(g_data.get("blocked", False))
+                result["country"] = str(g_data.get("country") or "")
+                result["region"] = str(g_data.get("region") or "")
+            else:
+                errors.append(f"geoblock HTTP {g_resp.status_code}")
+        except Exception as e_geo:
+            errors.append(f"geoblock: {e_geo}")
+
+        try:
+            c_resp = client_obj.get(f"{POLYMARKET_CLOB_HOST}/ok", timeout=6.0)
+            result["clob_ok"] = (c_resp.status_code == 200)
+            if c_resp.status_code != 200:
+                errors.append(f"clob HTTP {c_resp.status_code}")
+        except Exception as e_clob:
+            errors.append(f"clob: {e_clob}")
+
+        if errors:
+            result["error"] = "; ".join(errors)
+
+    if shared_client is not None:
+        _run_checks(shared_client)
+    else:
+        with httpx.Client(timeout=8.0, follow_redirects=True) as tmp_client:
+            _run_checks(tmp_client)
+
+    _CLOB_CONN_CACHE["ts"] = now
+    _CLOB_CONN_CACHE["data"] = dict(result)
+    return result
 
 
 # Глобальный кеш учетных записей CLOB (чтобы избежать лишних вызовов и повторных дериваций)

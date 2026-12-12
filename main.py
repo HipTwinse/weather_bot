@@ -136,6 +136,12 @@ async def run_health_check_server() -> None:
                 except Exception as e_w:
                     w_info["error"] = str(e_w)
 
+            try:
+                from clob_trader import check_clob_connectivity
+                clob_info = await asyncio.to_thread(check_clob_connectivity)
+            except Exception as e_clob:
+                clob_info = {"error": str(e_clob)}
+
             diag = {
                 "status": "online",
                 "version": "v8.2-rocksolid",
@@ -152,6 +158,7 @@ async def run_health_check_server() -> None:
                 "open_positions": open_pos,
                 "supervisor_restarts": _SUPERVISOR_RESTARTS,
                 "wallet": w_info,
+                "clob": clob_info,
                 "recent_logs": list(_MEM_LOG_HANDLER.buffer)[-35:],
             }
             return web.json_response(diag)
