@@ -128,17 +128,21 @@ async def run_health_check_server() -> None:
                         w_info["has_pk"] = bool(w.get("private_key"))
                         w_info["eoa"] = w.get("wallet_address", "")
                         w_info["proxy"] = w.get("proxy_address", "")
-                        w_info["balance"] = get_wallet_collateral_balance(
-                            raw_key=w.get("private_key", ""),
-                            wallet_address=w.get("wallet_address", ""),
-                            proxy_address=w.get("proxy_address", ""),
+                        w_info["balance"] = await asyncio.wait_for(
+                            asyncio.to_thread(
+                                get_wallet_collateral_balance,
+                                raw_key=w.get("private_key", ""),
+                                wallet_address=w.get("wallet_address", ""),
+                                proxy_address=w.get("proxy_address", ""),
+                            ),
+                            timeout=6.0,
                         )
                 except Exception as e_w:
                     w_info["error"] = str(e_w)
 
             try:
                 from clob_trader import check_clob_connectivity
-                clob_info = await asyncio.to_thread(check_clob_connectivity)
+                clob_info = await asyncio.wait_for(asyncio.to_thread(check_clob_connectivity), timeout=6.0)
             except Exception as e_clob:
                 clob_info = {"error": str(e_clob)}
 
@@ -359,6 +363,11 @@ async def start_bot_with_retry(dp: Dispatcher) -> None:
             # Запуск неубиваемого супервизора автосканера и Keep-Alive пингера Render
             scanner_task = asyncio.create_task(auto_scanner_supervisor(bot))
             keepalive_task = asyncio.create_task(render_keepalive_loop())
+            try:
+                from clob_trader import check_clob_connectivity
+                asyncio.create_task(asyncio.to_thread(check_clob_connectivity, True))
+            except Exception:
+                pass
 
             logger.info("🚀 УСПЕШНО! Weather Alpha Engine v8.0 запущен и слушает команды.")
             polling_task = asyncio.create_task(dp.start_polling(bot, handle_signals=False))

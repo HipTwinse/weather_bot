@@ -100,8 +100,10 @@ def check_clob_connectivity(force: bool = False) -> Dict[str, Any]:
 
     def _run_checks(client_obj: Any) -> None:
         errors = []
+        headers = {"User-Agent": "Mozilla/5.0"}
+        req_timeout = httpx.Timeout(5.0)
         try:
-            g_resp = client_obj.get("https://polymarket.com/api/geoblock", timeout=6.0)
+            g_resp = client_obj.get("https://polymarket.com/api/geoblock", headers=headers, timeout=req_timeout)
             if g_resp.status_code == 200:
                 g_data = g_resp.json()
                 result["geoblocked"] = bool(g_data.get("blocked", False))
@@ -113,7 +115,7 @@ def check_clob_connectivity(force: bool = False) -> Dict[str, Any]:
             errors.append(f"geoblock: {e_geo}")
 
         try:
-            c_resp = client_obj.get(f"{POLYMARKET_CLOB_HOST}/ok", timeout=6.0)
+            c_resp = client_obj.get(f"{POLYMARKET_CLOB_HOST}/ok", headers=headers, timeout=req_timeout)
             result["clob_ok"] = (c_resp.status_code == 200)
             if c_resp.status_code != 200:
                 errors.append(f"clob HTTP {c_resp.status_code}")
@@ -128,6 +130,12 @@ def check_clob_connectivity(force: bool = False) -> Dict[str, Any]:
     else:
         with httpx.Client(timeout=8.0, follow_redirects=True) as tmp_client:
             _run_checks(tmp_client)
+
+    logger.info(
+        f"🌐 Polymarket CLOB check: clob_ok={result['clob_ok']}, geoblocked={result['geoblocked']}, "
+        f"country={result['country']}/{result['region']}, via_proxy={result['via_proxy']}"
+        + (f", err={result['error']}" if result["error"] else "")
+    )
 
     _CLOB_CONN_CACHE["ts"] = now
     _CLOB_CONN_CACHE["data"] = dict(result)
