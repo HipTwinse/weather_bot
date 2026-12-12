@@ -138,13 +138,21 @@ async def run_health_check_server() -> None:
                             timeout=6.0,
                         )
                 except Exception as e_w:
-                    w_info["error"] = str(e_w)
+                    w_info["error"] = f"{type(e_w).__name__}: {e_w}"
 
             try:
-                from clob_trader import check_clob_connectivity
-                clob_info = await asyncio.wait_for(asyncio.to_thread(check_clob_connectivity), timeout=6.0)
+                import clob_trader
+                cached_clob = clob_trader._CLOB_CONN_CACHE.get("data")
+                cached_ts = float(clob_trader._CLOB_CONN_CACHE.get("ts", 0.0))
+                if cached_clob is not None and (time.time() - cached_ts) < 900.0:
+                    clob_info = dict(cached_clob)
+                else:
+                    clob_info = await asyncio.wait_for(
+                        asyncio.to_thread(clob_trader.check_clob_connectivity),
+                        timeout=6.0,
+                    )
             except Exception as e_clob:
-                clob_info = {"error": str(e_clob)}
+                clob_info = {"error": f"{type(e_clob).__name__}: {e_clob}"}
 
             diag = {
                 "status": "online",
@@ -411,7 +419,7 @@ async def main() -> None:
     import concurrent.futures
     try:
         loop = asyncio.get_running_loop()
-        loop.set_default_executor(concurrent.futures.ThreadPoolExecutor(max_workers=8, thread_name_prefix="WeatherWorker"))
+        loop.set_default_executor(concurrent.futures.ThreadPoolExecutor(max_workers=16, thread_name_prefix="WeatherWorker"))
     except Exception as e_pool:
         logger.debug(f"Не удалось переопределить default_executor: {e_pool}")
 

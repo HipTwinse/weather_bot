@@ -29,13 +29,30 @@ POLYGON_CHAIN_ID = 137
 # Опциональный выделенный прокси для обхода геоблокировок Polymarket (задается только через ENV)
 DEFAULT_CLOB_PROXY = ""
 _PROXY_SETUP_DONE = False
+_PROXY_DISABLED_BY_FALLBACK = False
 _CLOB_CONN_CACHE: Dict[str, Any] = {"ts": 0.0, "data": None}
+_CLOB_CREDS_CACHE: Dict[str, Any] = {}
+
+
+def _reset_clob_to_direct(reason: str) -> None:
+    """Отключает неисправный прокси и переводит CLOB-клиент на прямое соединение."""
+    global _PROXY_DISABLED_BY_FALLBACK, _PROXY_SETUP_DONE
+    try:
+        import httpx
+        from py_clob_client_v2.http_helpers import helpers as _clob_helpers
+        _clob_helpers._http_client = httpx.Client(timeout=30.0, follow_redirects=True)
+    except Exception as e_reset:
+        logger.debug(f"Не удалось сбросить HTTP-клиент CLOB на прямое соединение: {e_reset}")
+    _PROXY_DISABLED_BY_FALLBACK = True
+    _PROXY_SETUP_DONE = True
+    _CLOB_CREDS_CACHE.clear()
+    logger.warning(f"⚠️ Прокси CLOB отключен ({reason}) — переключено на прямое соединение.")
 
 
 def ensure_clob_proxy():
     """Гарантирует подключение прокси, если он явно задан в переменных окружения."""
     global _PROXY_SETUP_DONE
-    if _PROXY_SETUP_DONE:
+    if _PROXY_SETUP_DONE or _PROXY_DISABLED_BY_FALLBACK:
         return
     raw_proxy = os.getenv("POLYMARKET_PROXY", "").strip() or os.getenv("CLOB_PROXY", "").strip() or DEFAULT_CLOB_PROXY
     if not raw_proxy:
@@ -80,7 +97,9 @@ def check_clob_connectivity(force: bool = False) -> Dict[str, Any]:
         return dict(cached)
 
     ensure_clob_proxy()
-    via_proxy = bool(os.getenv("POLYMARKET_PROXY", "").strip() or os.getenv("CLOB_PROXY", "").strip())
+    via_proxy = (not _PROXY_DISABLED_BY_FALLBACK) and bool(
+        os.getenv("POLYMARKET_PROXY", "").strip() or os.getenv("CLOB_PROXY", "").strip()
+    )
     result: Dict[str, Any] = {
         "via_proxy": via_proxy,
         "clob_ok": False,
@@ -91,12 +110,13 @@ def check_clob_connectivity(force: bool = False) -> Dict[str, Any]:
     }
 
     import httpx
-    shared_client = None
-    try:
-        from py_clob_client_v2.http_helpers import helpers as _clob_helpers
-        shared_client = getattr(_clob_helpers, "_http_client", None)
-    except Exception:
-        shared_client = None
+
+    def _get_shared_client() -> Any:
+        try:
+            from py_clob_client_v2.http_helpers import helpers as _clob_helpers
+            return getattr(_clob_helpers, "_http_client", None)
+        except Exception:
+            return None
 
     def _run_checks(client_obj: Any) -> None:
         errors = []
@@ -125,11 +145,30 @@ def check_clob_connectivity(force: bool = False) -> Dict[str, Any]:
         if errors:
             result["error"] = "; ".join(errors)
 
+    shared_client = _get_shared_client()
     if shared_client is not None:
         _run_checks(shared_client)
     else:
         with httpx.Client(timeout=8.0, follow_redirects=True) as tmp_client:
             _run_checks(tmp_client)
+
+    err_low = result["error"].lower()
+    proxy_err_markers = ("invalid username", "password", "407", "proxy", "connect")
+    if (
+        via_proxy
+        and not result["clob_ok"]
+        and (result["geoblocked"] is None or any(m in err_low for m in proxy_err_markers))
+    ):
+        _reset_clob_to_direct(result["error"] or "proxy unreachable")
+        result["via_proxy"] = False
+        result["fallback_from_broken_proxy"] = True
+        result["error"] = ""
+        direct_client = _get_shared_client()
+        if direct_client is not None:
+            _run_checks(direct_client)
+        else:
+            with httpx.Client(timeout=8.0, follow_redirects=True) as tmp_client:
+                _run_checks(tmp_client)
 
     logger.info(
         f"🌐 Polymarket CLOB check: clob_ok={result['clob_ok']}, geoblocked={result['geoblocked']}, "
@@ -140,10 +179,6 @@ def check_clob_connectivity(force: bool = False) -> Dict[str, Any]:
     _CLOB_CONN_CACHE["ts"] = now
     _CLOB_CONN_CACHE["data"] = dict(result)
     return result
-
-
-# Глобальный кеш учетных записей CLOB (чтобы избежать лишних вызовов и повторных дериваций)
-_CLOB_CREDS_CACHE: Dict[str, Any] = {}
 
 
 def _derive_and_set_api_creds(client: ClobClient) -> Any:

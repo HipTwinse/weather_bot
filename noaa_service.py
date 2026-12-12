@@ -223,7 +223,8 @@ def get_taf(icao_code: str) -> Dict[str, Any]:
 def get_noaa_package(icao_code: str) -> Dict[str, Any]:
     """Объединенная функция для параллельного получения пакета METAR + TAF по ICAO."""
     cleaned_icao = icao_code.strip().upper() if icao_code else ""
-    with ThreadPoolExecutor(max_workers=2) as pool:
+    pool = ThreadPoolExecutor(max_workers=2)
+    try:
         metar_future = pool.submit(get_metar, cleaned_icao)
         taf_future = pool.submit(get_taf, cleaned_icao)
         try:
@@ -234,6 +235,8 @@ def get_noaa_package(icao_code: str) -> Dict[str, Any]:
             taf_data = taf_future.result(timeout=10.0)
         except Exception as e:
             taf_data = {"available": False, "error": str(e), "raw": None}
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
     return {
         "icao": cleaned_icao,
         "metar": metar_data,

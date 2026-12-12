@@ -305,3 +305,70 @@ def test_clob_proxy_disabled_by_default():
         clob_trader._PROXY_SETUP_DONE = False
         clob_trader.ensure_clob_proxy()
         assert clob_trader._PROXY_SETUP_DONE is True
+
+
+def test_openmeteo_429_large_retry_after_does_not_sleep():
+    import openmeteo_service
+
+    openmeteo_service.clear_forecast_cache()
+    openmeteo_service.clear_model_updates_cache()
+
+    resp_429 = mock.MagicMock()
+    resp_429.status_code = 429
+    resp_429.headers = {"Retry-After": "3600"}
+
+    with mock.patch("openmeteo_service.requests.get", return_value=resp_429), \
+         mock.patch("openmeteo_service.time.sleep") as mock_sleep:
+        res = openmeteo_service.fetch_openmeteo_forecast(
+            51.5, 0.05, "Europe/London", "2026-12-12", use_cache=False
+        )
+
+    assert isinstance(res, dict)
+    mock_sleep.assert_not_called()
+    openmeteo_service.clear_forecast_cache()
+
+
+def test_clob_connectivity_auto_fallback_from_broken_proxy():
+    import httpx
+    import clob_trader
+    from py_clob_client_v2.http_helpers import helpers as _clob_helpers
+
+    broken_client = mock.MagicMock()
+    broken_client.get.side_effect = RuntimeError("Invalid username/password")
+
+    direct_geo = mock.MagicMock()
+    direct_geo.status_code = 200
+    direct_geo.json.return_value = {"blocked": False, "country": "SG", "region": "01"}
+
+    direct_ok = mock.MagicMock()
+    direct_ok.status_code = 200
+
+    direct_client = mock.MagicMock()
+    direct_client.get.side_effect = [direct_geo, direct_ok]
+
+    orig_client = _clob_helpers._http_client
+    orig_done = clob_trader._PROXY_SETUP_DONE
+    orig_disabled = clob_trader._PROXY_DISABLED_BY_FALLBACK
+    orig_cache = dict(clob_trader._CLOB_CONN_CACHE)
+
+    try:
+        clob_trader._PROXY_SETUP_DONE = True
+        clob_trader._PROXY_DISABLED_BY_FALLBACK = False
+        _clob_helpers._http_client = broken_client
+
+        with mock.patch.dict(os.environ, {"POLYMARKET_PROXY": "socks5://bad:bad@127.0.0.1:6641"}), \
+             mock.patch.object(httpx, "Client", return_value=direct_client):
+            res = clob_trader.check_clob_connectivity(force=True)
+
+        assert res["via_proxy"] is False
+        assert res["clob_ok"] is True
+        assert res["geoblocked"] is False
+        assert res["country"] == "SG"
+        assert res.get("fallback_from_broken_proxy") is True
+        assert clob_trader._PROXY_DISABLED_BY_FALLBACK is True
+    finally:
+        _clob_helpers._http_client = orig_client
+        clob_trader._PROXY_SETUP_DONE = orig_done
+        clob_trader._PROXY_DISABLED_BY_FALLBACK = orig_disabled
+        clob_trader._CLOB_CONN_CACHE.clear()
+        clob_trader._CLOB_CONN_CACHE.update(orig_cache)

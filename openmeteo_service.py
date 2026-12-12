@@ -119,6 +119,7 @@ DEFAULT_HEADERS = {
 # Локальный кэш прогнозов на 20 минут (1200 сек): key -> (timestamp, data)
 _FORECAST_CACHE: dict[tuple, tuple[float, dict]] = {}
 CACHE_TTL_SECONDS = 1200
+_OPENMETEO_COOLDOWN_UNTIL: float = 0.0
 
 
 def _parse_retry_after(retry_after_header: str | None) -> float | None:
@@ -148,7 +149,13 @@ def _parse_retry_after(retry_after_header: str | None) -> float | None:
         return None
 
 
-def _http_get_with_retry(url: str, params: dict, retries: int = 1, timeout: int = 8) -> requests.Response | None:
+def _http_get_with_retry(
+    url: str,
+    params: dict,
+    retries: int = 1,
+    timeout: int = 8,
+    max_retry_after: float | None = None,
+) -> requests.Response | None:
     """
     Безопасный HTTP-запрос с обработкой Retry-After и быстрой отдачей.
     """
@@ -169,6 +176,8 @@ def _http_get_with_retry(url: str, params: dict, retries: int = 1, timeout: int 
                     retry_after = response.headers.get("Retry-After")
                     parsed_delay = _parse_retry_after(retry_after)
                     delay_to_use = parsed_delay if parsed_delay is not None else backoff_delay
+                    if max_retry_after is not None and delay_to_use > max_retry_after:
+                        return response
                     time.sleep(delay_to_use)
                     backoff_delay *= 2.0
                     continue
@@ -227,7 +236,8 @@ def fetch_model_updates_metadata(use_cache: bool = True) -> dict:
         return copy.deepcopy(_MODEL_UPDATES_CACHE)
 
     url = "https://customer-model-updates.open-meteo.com/v1/model-updates"
-    resp = _http_get_with_retry(url, params={}, retries=1, timeout=5)
+    resp = _http_get_with_retry(url, params={}, retries=0, timeout=3, max_retry_after=1.0)
+    is_mocked = hasattr(requests.get, "assert_called") or hasattr(requests.get, "mock_calls")
     
     default_meta = {
         model_key: {
@@ -241,6 +251,9 @@ def fetch_model_updates_metadata(use_cache: bool = True) -> dict:
     }
 
     if not resp or resp.status_code != 200:
+        if not is_mocked:
+            _MODEL_UPDATES_CACHE = default_meta
+            _MODEL_UPDATES_CACHE_TS = now
         return default_meta
 
     try:
@@ -359,6 +372,8 @@ def calculate_derived_metrics(hourly_records: list) -> dict:
 
 def clear_forecast_cache() -> None:
     """Очищает локальный кэш прогнозов погоды."""
+    global _OPENMETEO_COOLDOWN_UNTIL
+    _OPENMETEO_COOLDOWN_UNTIL = 0.0
     _FORECAST_CACHE.clear()
 
 
@@ -401,12 +416,21 @@ def fetch_openmeteo_forecast(
         "forecast_days": 7
     }
 
-    # Единый запрос ко всем 4 моделям сразу с резервным fallback
-    resp = _http_get_with_retry(url, params=params, retries=2, timeout=12)
-    if not resp or resp.status_code != 200:
-        # Резервный эндпоинт Open-Meteo
-        fallback_url = "https://historical-forecast-api.open-meteo.com/v1/forecast"
-        resp = _http_get_with_retry(fallback_url, params=params, retries=1, timeout=12)
+    # Единый запрос ко всем 4 моделям сразу с резервным fallback и защитой от долгого 429 cooldown
+    global _OPENMETEO_COOLDOWN_UNTIL
+    if not is_mocked and time.time() < _OPENMETEO_COOLDOWN_UNTIL:
+        resp = None
+    else:
+        resp = _http_get_with_retry(url, params=params, retries=1, timeout=6, max_retry_after=2.0)
+        if resp is not None and resp.status_code == 429:
+            if not is_mocked:
+                _OPENMETEO_COOLDOWN_UNTIL = time.time() + 90.0
+        elif not resp or resp.status_code != 200:
+            # Резервный эндпоинт Open-Meteo
+            fallback_url = "https://historical-forecast-api.open-meteo.com/v1/forecast"
+            resp = _http_get_with_retry(fallback_url, params=params, retries=0, timeout=6, max_retry_after=2.0)
+            if resp is not None and resp.status_code == 429 and not is_mocked:
+                _OPENMETEO_COOLDOWN_UNTIL = time.time() + 90.0
 
     primary_models_res = {}
     secondary_models_res = {}

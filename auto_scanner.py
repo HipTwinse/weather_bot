@@ -2918,10 +2918,13 @@ async def run_auto_scanner(bot: Bot) -> None:
                     except Exception as e_pw:
                         logger.debug(f"Предварительный прогрев каталога Polymarket: {e_pw}")
 
-                    # Параллельный сбор метрик городов с отказоустойчивой защитой
+                    # Параллельный сбор метрик городов с ограничением конкурентности и отказоустойчивой защитой
+                    city_sem = asyncio.Semaphore(3)
+
                     async def fetch_city_safe(c_icao: str) -> Optional[Dict[str, Any]]:
                         try:
-                            return await asyncio.wait_for(collect_city_metrics(c_icao), timeout=35.0)
+                            async with city_sem:
+                                return await asyncio.wait_for(collect_city_metrics(c_icao), timeout=35.0)
                         except asyncio.TimeoutError:
                             logger.warning(f"⏱️ Таймаут (35 сек) при сборе метрик для {c_icao}, формируем резервную сводку...")
                             cached_f = _FORECAST_CACHE.get(c_icao, {}).get("data", {})
@@ -3046,8 +3049,10 @@ async def run_auto_scanner(bot: Bot) -> None:
                         _LAST_AUDIT_REPORT_DATE = today_khv_str
                         logger.info("🌙 Формирование и отправка единого суточного аудиторского отчета (23:37 ХБР)...")
                         try:
-                            await send_daily_audit_report(bot, today_khv_str)
+                            await asyncio.wait_for(send_daily_audit_report(bot, today_khv_str), timeout=120.0)
                             set_bot_state("last_audit_report_date", today_khv_str)
+                        except asyncio.TimeoutError:
+                            logger.error("⏱️ Таймаут (120 сек) при отправке единого суточного отчета (23:37 ХБР).")
                         except Exception as audit_err:
                             logger.error(f"Ошибка отправки единого суточного отчета: {audit_err}", exc_info=True)
 
