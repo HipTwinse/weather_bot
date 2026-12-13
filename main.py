@@ -154,9 +154,16 @@ async def run_health_check_server() -> None:
             except Exception as e_clob:
                 clob_info = {"error": f"{type(e_clob).__name__}: {e_clob}"}
 
+            sniper_info = {}
+            try:
+                import auto_scanner as _as_mod
+                sniper_info = dict(getattr(_as_mod, "_SNIPER_STATE", {}))
+            except Exception:
+                sniper_info = {}
+
             diag = {
                 "status": "online",
-                "version": "v8.2-rocksolid",
+                "version": "v8.3-sniper",
                 "uptime_seconds": uptime,
                 "uptime_human": f"{uptime // 3600}h {(uptime % 3600) // 60}m {uptime % 60}s",
                 "khv_time": now_khv.strftime("%Y-%m-%d %H:%M:%S"),
@@ -171,6 +178,7 @@ async def run_health_check_server() -> None:
                 "supervisor_restarts": _SUPERVISOR_RESTARTS,
                 "wallet": w_info,
                 "clob": clob_info,
+                "sniper": sniper_info,
                 "recent_logs": list(_MEM_LOG_HANDLER.buffer)[-35:],
             }
             return web.json_response(diag)

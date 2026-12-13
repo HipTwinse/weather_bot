@@ -63,7 +63,7 @@ from database import (
     get_city_daily_summary,
     get_closed_positions_by_session,
 )
-from noaa_service import get_noaa_package
+from noaa_service import get_noaa_package, get_metar_batch
 from openmeteo_service import fetch_openmeteo_forecast
 from polymarket_service import (
     find_city_weather_event,
@@ -787,7 +787,11 @@ def _cleanup_memory_after_cycle() -> None:
             pass
 
 
-async def collect_city_metrics(icao: str) -> Dict[str, Any]:
+async def collect_city_metrics(
+    icao: str,
+    force_metar: bool = False,
+    prefetched_metar: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
     """Собирает полный набор метеометрик и моделей по одному городу с раздельным отказоустойчивым кэшированием."""
     airport = resolve_airport(icao)
     if not airport:
@@ -824,9 +828,13 @@ async def collect_city_metrics(icao: str) -> Dict[str, Any]:
             logger.debug(f"Open-Meteo для {icao} взят из резерва/кэша: {e_f}")
             forecast_data = cached_f["data"] if cached_f else {}
 
-    # 2. Фактические данные NOAA METAR: кэш 120 секунд (защита от частых параллельных повторов)
+    # 2. Фактические данные NOAA METAR: поддержка снайперской подмены или кэш 120 секунд
     cached_n = _NOAA_CACHE.get(icao)
-    if cached_n and (current_ts - cached_n["ts"] < 120.0) and cached_n.get("data"):
+    if prefetched_metar and prefetched_metar.get("available"):
+        prev_taf = (cached_n.get("data", {}).get("taf", {}) if cached_n else {})
+        noaa_data = {"icao": icao, "metar": prefetched_metar, "taf": prev_taf}
+        _NOAA_CACHE[icao] = {"ts": current_ts, "data": noaa_data}
+    elif (not force_metar) and cached_n and (current_ts - cached_n["ts"] < 120.0) and cached_n.get("data"):
         noaa_data = cached_n["data"]
     else:
         try:
@@ -904,6 +912,9 @@ async def collect_city_metrics(icao: str) -> Dict[str, Any]:
         "avg_peak": avg_peak,
         "orderbook": orderbook,
         "event": poly_event,
+        "metar_obs_utc": metar.get("observation_time_utc"),
+        "metar_lag_sec": metar.get("metar_lag_sec"),
+        "metar_source": metar.get("source", "awc"),
     }
 
 
@@ -2027,7 +2038,12 @@ async def check_and_execute_auto_buy(
                 await asyncio.to_thread(
                     record_daily_action,
                     uid, "SKIP", icao, strike_str, price_cents,
-                    {"reason": f"Цена вне рабочего диапазона 20-55¢ ({price_cents:.0f}¢)"}
+                    {
+                        "reason": f"Цена вне рабочего диапазона 20-55¢ ({price_cents:.0f}¢)",
+                        "metar_obs_utc": cm.get("metar_obs_utc"),
+                        "metar_lag_sec": cm.get("metar_lag_sec"),
+                        "metar_source": cm.get("metar_source"),
+                    }
                 )
                 continue
 
@@ -2040,7 +2056,13 @@ async def check_and_execute_auto_buy(
                 await asyncio.to_thread(
                     record_daily_action,
                     uid, "SKIP", icao, strike_str, price_cents,
-                    {"reason": f"Низкий рейтинг надежности ({conf_score:.0f}/100)", "reasons": conf_reasons}
+                    {
+                        "reason": f"Низкий рейтинг надежности ({conf_score:.0f}/100)",
+                        "reasons": conf_reasons,
+                        "metar_obs_utc": cm.get("metar_obs_utc"),
+                        "metar_lag_sec": cm.get("metar_lag_sec"),
+                        "metar_source": cm.get("metar_source"),
+                    }
                 )
                 continue
 
@@ -2059,6 +2081,9 @@ async def check_and_execute_auto_buy(
                 "raw_metar": raw_metar,
                 "rate_str": cm.get("rate_str", "Н/Д"),
                 "rem_hours_str": rem_hours_str,
+                "metar_obs_utc": cm.get("metar_obs_utc"),
+                "metar_lag_sec": cm.get("metar_lag_sec"),
+                "metar_source": cm.get("metar_source"),
             })
 
         if not candidates:
@@ -2246,14 +2271,21 @@ async def check_and_execute_auto_buy(
                             "conf_label": cand["conf_label"],
                             "reasons": cand["conf_reasons"],
                             "ai_verdict": ai_reason,
+                            "metar_obs_utc": cand.get("metar_obs_utc"),
+                            "metar_lag_sec": cand.get("metar_lag_sec"),
+                            "metar_source": cand.get("metar_source"),
                         }
                     )
                     reasons_str = "\n".join(f"• {r}" for r in cand["conf_reasons"])
+                    lag_sec = cand.get("metar_lag_sec")
+                    lag_src = str(cand.get("metar_source") or "awc").upper()
+                    lag_line = f"• <b>Реакция на сводку:</b> <b>{lag_sec:.0f}с</b> ({lag_src})\n" if lag_sec is not None else ""
                     buy_msg = (
                         f"⚡ <b>Босс, ордер исполнен! Вошли в рынок на опережение толпы:</b>\n\n"
                         f"• <b>Локация:</b> {cand['city_name']}\n"
                         f"• <b>Выбранный исход:</b> <code>{cand['outcomes']}</code>\n"
                         f"• <b>Цена входа:</b> <b>{cand['price_cents']:.0f}¢</b>\n"
+                        f"{lag_line}"
                         f"• <b>Баланс кошелька:</b> <b>${effective_balance:.2f} USDC</b> (свободно: <b>${free_cash:.2f} USDC</b>)\n"
                         f"• <b>Сайз позиции:</b> <b>${trade_cost:.2f} USDC</b> (доля: <b>{risk_pct}%</b> от баланса | ~{shares:.2f} шт.)\n"
                         f"• <b>Рейтинг надежности:</b> {cand['conf_label']} (<b>{cand['conf_score']:.0f}/100</b>)\n"
@@ -2852,6 +2884,115 @@ async def send_consolidated_digest(
     return sent_count > 0
 
 
+_SNIPER_LAST_OBS: Dict[str, str] = {}
+_SNIPER_STATE: Dict[str, Any] = {
+    "enabled": True,
+    "last_tick_utc": "",
+    "catches_count": 0,
+    "last_catch": None,
+}
+
+
+def is_sniper_hot_minute(minute: int) -> bool:
+    """
+    Возвращает True в горячие минуты выхода METAR по Европе, Азии и США:
+    - :50..:59 (США :51-:55, Лондон :50)
+    - :00..:08 (Европа/Азия :00 + задержка доставки)
+    - :19..:27 (Лондон :20 + задержка)
+    - :29..:38 (Европа/Азия :30 + задержка)
+    """
+    return (
+        50 <= minute <= 59
+        or 0 <= minute <= 8
+        or 19 <= minute <= 27
+        or 29 <= minute <= 38
+    )
+
+
+async def run_metar_sniper(bot: Bot) -> None:
+    """
+    Высокочастотный снайпер свежих METAR-сводок.
+    Не дублирует 30-минутный дайджест в Telegram, а мгновенно запускает
+    оценку и покупку по городу в первые 15-20 секунд после выхода новой сводки.
+    """
+    logger.info("🎯 METAR-снайпер запущен (20с в горячие окна, 60с в фоне + первичный NOAA TGFTP).")
+    all_icaos = list(dict.fromkeys(list(TARGET_CITIES.keys()) + list(STANDBY_AUTO_BUY_CITIES.keys())))
+    warmed_up = False
+
+    while True:
+        try:
+            now_utc = datetime.now(zoneinfo.ZoneInfo("UTC"))
+            hot = is_sniper_hot_minute(now_utc.minute)
+            batch = await asyncio.wait_for(
+                asyncio.to_thread(get_metar_batch, all_icaos, hot),
+                timeout=15.0,
+            )
+            _SNIPER_STATE["last_tick_utc"] = now_utc.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+            if not warmed_up:
+                for icao, m_data in batch.items():
+                    obs_utc = m_data.get("observation_time_utc")
+                    if obs_utc:
+                        _SNIPER_LAST_OBS[icao] = str(obs_utc)
+                warmed_up = True
+                logger.info(f"🎯 METAR-снайпер прогрет: отслеживается {len(_SNIPER_LAST_OBS)}/{len(all_icaos)} станций.")
+            else:
+                fresh_cities: List[Tuple[str, Dict[str, Any]]] = []
+                for icao, m_data in batch.items():
+                    obs_utc = str(m_data.get("observation_time_utc") or "")
+                    if not obs_utc:
+                        continue
+                    prev_obs = _SNIPER_LAST_OBS.get(icao, "")
+                    if prev_obs and obs_utc > prev_obs:
+                        _SNIPER_LAST_OBS[icao] = obs_utc
+                        fresh_cities.append((icao, m_data))
+                    elif not prev_obs:
+                        _SNIPER_LAST_OBS[icao] = obs_utc
+
+                if fresh_cities:
+                    # Прогреваем каталог событий Polymarket один раз перед проверкой свежих городов
+                    try:
+                        from polymarket_service import get_all_active_weather_events
+                        await asyncio.wait_for(get_all_active_weather_events(), timeout=5.0)
+                    except Exception:
+                        pass
+
+                    for icao, m_data in fresh_cities:
+                        obs_utc = m_data.get("observation_time_utc", "")
+                        lag_sec = m_data.get("metar_lag_sec")
+                        src = str(m_data.get("source") or "awc").upper()
+                        _SNIPER_STATE["catches_count"] = int(_SNIPER_STATE.get("catches_count", 0)) + 1
+                        _SNIPER_STATE["last_catch"] = {
+                            "icao": icao,
+                            "obs_utc": obs_utc,
+                            "lag_sec": lag_sec,
+                            "source": src,
+                            "caught_utc": datetime.now(zoneinfo.ZoneInfo("UTC")).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                        }
+                        logger.info(
+                            f"🎯 [SNIPER] Поймана свежая сводка {icao}: {obs_utc} "
+                            f"(лаг: {lag_sec}с, источник: {src}, T={m_data.get('temp_c')}°C)"
+                        )
+                        try:
+                            cm = await asyncio.wait_for(
+                                collect_city_metrics(icao, force_metar=True, prefetched_metar=m_data),
+                                timeout=20.0,
+                            )
+                            if cm and cm.get("orderbook"):
+                                await check_and_execute_auto_buy(bot, [cm], include_standby=False)
+                        except Exception as sn_err:
+                            logger.warning(f"⚠️ [SNIPER] Ошибка обработки {icao}: {sn_err}")
+
+            sleep_sec = 20 if hot else 60
+            await asyncio.sleep(sleep_sec)
+        except asyncio.CancelledError:
+            logger.info("🛑 METAR-снайпер остановлен.")
+            break
+        except Exception as e_sn:
+            logger.debug(f"METAR-снайпер ошибка тика: {e_sn}")
+            await asyncio.sleep(20)
+
+
 async def run_auto_scanner(bot: Bot) -> None:
     """
     Основной цикл автоматического сканера.
@@ -2888,6 +3029,8 @@ async def run_auto_scanner(bot: Bot) -> None:
 
     # Запускаем непрерывный высокочастотный мониторинг позиций (каждые 15 сек при наличии сделок)
     monitor_task = asyncio.create_task(run_position_monitor(bot))
+    # Запускаем METAR-снайпер для мгновенной реакции на выход свежих сводок
+    sniper_task = asyncio.create_task(run_metar_sniper(bot))
 
     slot_retry_count = 0
     try:
@@ -3080,9 +3223,10 @@ async def run_auto_scanner(bot: Bot) -> None:
                 await asyncio.sleep(15)
 
     finally:
-        if monitor_task and not monitor_task.done():
-            monitor_task.cancel()
-            try:
-                await monitor_task
-            except (asyncio.CancelledError, Exception):
-                pass
+        for bg_task in (monitor_task, sniper_task):
+            if bg_task and not bg_task.done():
+                bg_task.cancel()
+                try:
+                    await bg_task
+                except (asyncio.CancelledError, Exception):
+                    pass
