@@ -1929,14 +1929,19 @@ async def check_and_execute_auto_buy(
             rem_hours_str = cm.get("rem_hours_str", "")
             temp_c = cm.get("temp_c")
 
+            # В боевом режиме бумажные тестовые заглушки не должны блокировать реальную сделку по городу
             already_has_pos = any(
-                p.get("icao") == icao and p.get("target_date") == target_date
+                p.get("icao") == icao
+                and p.get("target_date") == target_date
+                and (mode != "REAL" or not p.get("is_paper"))
                 for p in existing_positions
             )
             if already_has_pos:
                 continue
 
-            closed_today = await asyncio.to_thread(is_position_closed_today, uid, icao, None, target_date)
+            closed_today = await asyncio.to_thread(
+                is_position_closed_today, uid, icao, None, target_date, only_real=(mode == "REAL")
+            )
             if closed_today:
                 await asyncio.to_thread(
                     record_daily_action,
@@ -2315,18 +2320,25 @@ async def check_and_execute_auto_buy(
                         await bot.send_message(uid, fail_msg, parse_mode="HTML")
                     except Exception:
                         pass
-                    await asyncio.to_thread(
-                        add_position,
-                        uid,
-                        cand["icao"],
-                        cand["outcomes"],
-                        cand["target_date"],
-                        cand["price_cents"],
-                        shares,
-                        cand["token_id"],
-                        1,  # is_paper = 1
-                        cand["conf_score"],
+                    has_paper_today = any(
+                        p.get("icao") == cand["icao"]
+                        and p.get("target_date") == cand["target_date"]
+                        and p.get("is_paper")
+                        for p in existing_positions
                     )
+                    if not has_paper_today:
+                        await asyncio.to_thread(
+                            add_position,
+                            uid,
+                            cand["icao"],
+                            cand["outcomes"],
+                            cand["target_date"],
+                            cand["price_cents"],
+                            shares,
+                            cand["token_id"],
+                            1,  # is_paper = 1
+                            cand["conf_score"],
+                        )
                     open_allocated += trade_cost
                     await asyncio.to_thread(
                         record_daily_action,

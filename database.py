@@ -261,20 +261,27 @@ def get_position_by_id(pos_id: int) -> Optional[Dict[str, Any]]:
         return dict(row) if row else None
 
 
-def is_position_closed_today(user_id: int, icao: str, outcomes: Optional[str] = None, target_date: str = "") -> bool:
+def is_position_closed_today(
+    user_id: int,
+    icao: str,
+    outcomes: Optional[str] = None,
+    target_date: str = "",
+    only_real: bool = False,
+) -> bool:
     """Проверяет, была ли данная сделка (или любая сделка по городу на эту дату) уже закрыта сегодня."""
+    real_clause = " AND COALESCE(is_paper, 0) = 0" if only_real else ""
     with sqlite3.connect(DB_PATH) as conn:
         cursor = conn.cursor()
         if outcomes:
-            cursor.execute("""
+            cursor.execute(f"""
                 SELECT 1 FROM user_positions
-                WHERE user_id = ? AND icao = ? AND outcomes = ? AND target_date = ? AND status = 'CLOSED'
+                WHERE user_id = ? AND icao = ? AND outcomes = ? AND target_date = ? AND status = 'CLOSED'{real_clause}
                 LIMIT 1
             """, (user_id, icao.strip().upper(), outcomes.strip(), target_date.strip()))
         else:
-            cursor.execute("""
+            cursor.execute(f"""
                 SELECT 1 FROM user_positions
-                WHERE user_id = ? AND icao = ? AND target_date = ? AND status = 'CLOSED'
+                WHERE user_id = ? AND icao = ? AND target_date = ? AND status = 'CLOSED'{real_clause}
                 LIMIT 1
             """, (user_id, icao.strip().upper(), target_date.strip()))
         return cursor.fetchone() is not None
