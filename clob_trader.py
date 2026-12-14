@@ -5,6 +5,7 @@
 """
 
 import logging
+import math
 import os
 import re
 import time
@@ -341,7 +342,11 @@ def query_onchain_token_balance(wallet_address: str, token_id: str) -> float:
                     res = r.json()
                     if "result" in res and "error" not in res:
                         raw = int(res["result"], 16)
-                        return round(raw / 1e6, 4)
+                        bal = round(raw / 1e6, 4)
+                        if bal > 0:
+                            return bal
+                        # Токены Protocol V2 / Exchange V3 могут отсутствовать на legacy CTF — переходим к Data API v2
+                        break
             except Exception:
                 continue
     except Exception as e:
@@ -459,6 +464,7 @@ def get_token_balance(
     raw_key: str,
     token_id: str,
     proxy_address: str = "",
+    signature_type: Optional[int] = None,
 ) -> float:
     """Возвращает количество контрактов (shares) конкретного токена на балансе."""
     if not token_id:
@@ -486,7 +492,10 @@ def get_token_balance(
     # 3. Fallback на CLOB API
     try:
         key = clean_private_key(raw_key)
-        sig_type = 3 if (proxy_address and wallet_address and proxy_address.lower() != wallet_address.lower()) else 0
+        if proxy_address and wallet_address and proxy_address.lower() != wallet_address.lower():
+            sig_type = signature_type if signature_type in (1, 2, 3) else 3
+        else:
+            sig_type = 0
         client = ClobClient(
             host=POLYMARKET_CLOB_HOST,
             key=key,
@@ -504,6 +513,42 @@ def get_token_balance(
         logger.warning(f"Не удалось получить баланс токена {token_id} через CLOB: {e}")
 
     return 0.0
+
+
+def _snap_price_down(price: float, tick_size: float) -> float:
+    """Округляет цену вниз строго к сетке tick_size, исключая ошибки округления биржи."""
+    t = tick_size if tick_size and tick_size > 0 else 0.01
+    steps = math.floor((float(price) + 1e-9) / t)
+    return round(max(t, steps * t), 4)
+
+
+def _is_clob_order_success(resp: Any) -> bool:
+    """Проверяет, что ответ CLOB подтверждает принятие/исполнение ордера без ошибки."""
+    return isinstance(resp, dict) and bool(resp.get("success") or (resp.get("orderID") and not resp.get("errorMsg")))
+
+
+def _extract_clob_error(resp: Any) -> str:
+    """Извлекает текст ошибки из HTTP-200 JSON-ответа CLOB при отказе биржи."""
+    if isinstance(resp, dict):
+        return str(resp.get("errorMsg") or resp.get("error") or resp)
+    return str(resp or "неизвестный ответ биржи")
+
+
+def _get_best_bid_price(client: ClobClient, token_id: str) -> Optional[float]:
+    """Читает максимальную цену покупателя (Best Bid) из стакана CLOB без падения на мусорные 1¢ биды."""
+    try:
+        book = client.get_order_book(token_id)
+        bids = book.get("bids") if isinstance(book, dict) else getattr(book, "bids", None)
+        if not bids:
+            return None
+        prices = []
+        for b in bids:
+            p = b.get("price") if isinstance(b, dict) else getattr(b, "price", None)
+            if p is not None and float(p) > 0:
+                prices.append(float(p))
+        return max(prices) if prices else None
+    except Exception:
+        return None
 
 
 def _is_exchange_version_hash_mismatch(err: Any) -> bool:
@@ -572,22 +617,30 @@ def execute_market_sell(
         except Exception:
             tick_size = 0.01
 
-        safe_worst_price = max(float(worst_price), tick_size)
-        safe_worst_price = min(safe_worst_price, 1.0 - tick_size)
-        safe_worst_price = round(safe_worst_price, 4)
+        safe_worst_price = _snap_price_down(min(max(float(worst_price), tick_size), 1.0 - tick_size), tick_size)
 
         # Способ 1: Прямой рыночный ордер V2 (с расчетом лучшей цены из стакана)
         target_sell_price = safe_worst_price
+        calc_sell_price: Optional[float] = None
         try:
             calc_p = client.calculate_market_price(token_id, "SELL", round(shares, 2), OrderType.FOK)
-            if calc_p and calc_p > 0:
-                target_sell_price = max(min(float(calc_p), safe_worst_price), tick_size)
+            if calc_p and float(calc_p) > 0:
+                calc_sell_price = float(calc_p)
         except Exception:
-            pass
+            # Если глубина стакана меньше объема FOK, берём верхний Best Bid напрямую, а не нижний бид стакана
+            calc_sell_price = _get_best_bid_price(client, token_id)
+
+        if calc_sell_price is not None and calc_sell_price > 0:
+            # Оставляем запас 2 тика вниз для мгновенного исполнения, выравнивая строго по tick_size
+            slippage_buf = max(0.02, 2.0 * tick_size)
+            floored = max(calc_sell_price - slippage_buf, safe_worst_price)
+            target_sell_price = min(_snap_price_down(floored, tick_size), round(1.0 - tick_size, 4))
+            target_sell_price = max(target_sell_price, safe_worst_price)
 
         # Все новые рынки Polymarket (Protocol V2) подписываются через position_id (Exchange V3).
         # Если рынок окажется старого образца (Exchange V2), автоматически откатываемся на token_id.
         prefer_v3 = True
+        last_sub_err: Any = None
 
         for m_type in (OrderType.FOK, OrderType.FAK):
             for use_v3 in (prefer_v3, not prefer_v3):
@@ -602,34 +655,49 @@ def execute_market_sell(
                     )
                     signed_order = client.create_market_order(market_args)
                     resp = client.post_order(signed_order, m_type)
-                    if isinstance(resp, dict) and (resp.get("success") or (resp.get("orderID") and not resp.get("errorMsg"))):
+                    if _is_clob_order_success(resp):
                         order_id = str(resp.get("orderID", "OK"))
                         return True, order_id, resp
+                    err_msg = _extract_clob_error(resp)
+                    last_sub_err = err_msg
+                    logger.info(f"MarketOrder ({m_type}, v3={use_v3}) отклонен биржей: {err_msg}")
+                    if use_v3 == prefer_v3 and _is_exchange_version_hash_mismatch(err_msg):
+                        prefer_v3 = not prefer_v3
+                        logger.info(f"Переключаю схему подписи продажи на v3={prefer_v3}...")
+                        continue
                     break
                 except Exception as e1:
                     logger.info(f"MarketOrder ({m_type}, v3={use_v3}) на продажу не сработал ({e1})...")
+                    last_sub_err = e1
                     if use_v3 == prefer_v3 and _is_exchange_version_hash_mismatch(e1):
                         prefer_v3 = not prefer_v3
                         logger.info(f"Переключаю схему подписи продажи на v3={prefer_v3}...")
                         continue
                     break
 
-        # Способ 2: Агрессивный ордер OrderArgs V2/V3 (только если объем >= 5 долей)
+        # Способ 2: Немедленный лимитный ордер FAK (без GTC, чтобы не помечать непроданный ордер как CLOSED)
         if shares >= 5.0:
-            for o_type in (OrderType.FAK, OrderType.GTC):
+            for o_type in (OrderType.FAK,):
                 for use_v3 in (prefer_v3, not prefer_v3):
                     try:
                         id_kwargs = {"position_id": token_id} if use_v3 else {"token_id": token_id}
                         order_args = OrderArgs(
                             **id_kwargs,
-                            price=safe_worst_price,
+                            price=target_sell_price,
                             size=round(shares, 2),
                             side="SELL",
                         )
                         resp2 = client.create_and_post_order(order_args, order_type=o_type)
-                        if isinstance(resp2, dict) and (resp2.get("success") or (resp2.get("orderID") and not resp2.get("errorMsg"))):
+                        if _is_clob_order_success(resp2):
                             order_id = str(resp2.get("orderID", "OK"))
                             return True, order_id, resp2
+                        err_msg2 = _extract_clob_error(resp2)
+                        last_sub_err = err_msg2
+                        logger.info(f"Попытка продажи ({o_type}, v3={use_v3}) отклонена: {err_msg2}")
+                        if use_v3 == prefer_v3 and _is_exchange_version_hash_mismatch(err_msg2):
+                            prefer_v3 = not prefer_v3
+                            logger.info(f"Переключаю схему подписи лимитной продажи на v3={prefer_v3}...")
+                            continue
                         break
                     except Exception as e_sub:
                         logger.info(f"Попытка продажи ({o_type}, v3={use_v3}) завершилась: {e_sub}")
@@ -642,7 +710,7 @@ def execute_market_sell(
         else:
             return False, f"Объем остатка ({shares:.2f} шт.) ниже лимита биржи (минимум 5 шт.). Продажа микро-остатка доступна через веб-интерфейс Polymarket", {}
 
-        return False, f"Биржа отклонила сделку ({locals().get('last_sub_err', 'нет ликвидности')})", {}
+        return False, f"Биржа отклонила сделку ({last_sub_err or 'нет ликвидности'})", {}
 
     except Exception as e:
         logger.error(f"Критическая ошибка исполнения автопродажи: {e}", exc_info=True)
@@ -702,26 +770,29 @@ def execute_market_buy(
         except Exception:
             tick_size = 0.01
 
-        safe_max_price = max(float(max_price), tick_size)
-        safe_max_price = min(safe_max_price, 0.99)
-        safe_max_price = round(safe_max_price, 4)
+        safe_max_price = _snap_price_down(min(max(float(max_price), tick_size), 0.99), tick_size)
 
         shares = round(amount_usd / safe_max_price, 2)
         if shares <= 0:
             return False, f"Некорректный расчет объема: {shares}", {}
 
-        # 1. Полноценный рыночный ордер на покупку (Market Order с расчетом лучшей цены из стакана)
+        # 1. Проверка стакана и ограничение цены жестким потолком safe_max_price
         target_market_price = safe_max_price
         try:
             calc_p = client.calculate_market_price(token_id, "BUY", round(amount_usd, 2), OrderType.FOK)
-            if calc_p and calc_p > 0:
-                target_market_price = min(max(float(calc_p), safe_max_price), 0.99)
+            if calc_p and float(calc_p) > safe_max_price + 1e-9:
+                return (
+                    False,
+                    f"Цена в стакане ({float(calc_p) * 100:.0f}¢) выше лимита входа ({safe_max_price * 100:.0f}¢)",
+                    {},
+                )
         except Exception as e_calc:
             logger.debug(f"Динамический расчет рыночной цены покупки: {e_calc}")
 
         # Все новые рынки Polymarket (Protocol V2) подписываются через position_id (Exchange V3).
         # Если рынок старого образца (Exchange V2), автоматически откатываемся на token_id.
         prefer_v3 = True
+        last_sub_err: Any = None
 
         # Пробуем рыночное исполнение FOK, затем FAK со скользящим спредом
         for m_type in (OrderType.FOK, OrderType.FAK):
@@ -737,22 +808,30 @@ def execute_market_buy(
                     )
                     signed_order = client.create_market_order(market_args)
                     resp = client.post_order(signed_order, m_type)
-                    if isinstance(resp, dict) and (resp.get("success") or (resp.get("orderID") and not resp.get("errorMsg"))):
+                    if _is_clob_order_success(resp):
                         order_id = str(resp.get("orderID", "OK"))
                         return True, order_id, resp
+                    err_msg = _extract_clob_error(resp)
+                    last_sub_err = err_msg
+                    logger.info(f"MarketOrder ({m_type}, v3={use_v3}) на покупку отклонен: {err_msg}")
+                    if use_v3 == prefer_v3 and _is_exchange_version_hash_mismatch(err_msg):
+                        prefer_v3 = not prefer_v3
+                        logger.info(f"Переключаю схему подписи покупки на v3={prefer_v3}...")
+                        continue
                     break
                 except Exception as e_mkt:
                     logger.info(f"MarketOrder ({m_type}, v3={use_v3}) на покупку не сработал: {e_mkt}")
+                    last_sub_err = e_mkt
                     if use_v3 == prefer_v3 and _is_exchange_version_hash_mismatch(e_mkt):
                         prefer_v3 = not prefer_v3
                         logger.info(f"Переключаю схему подписи покупки на v3={prefer_v3}...")
                         continue
                     break
 
-        # 2. Агрессивный лимитный ордер OrderArgs V2/V3 на покупку (FAK / GTC)
-        # ВАЖНО: Биржа Polymarket строго требует минимум 5 контрактов (Size >= 5) для любых лимитных ордеров!
+        # 2. Немедленный лимитный ордер FAK (без GTC, чтобы не записывать в БД неисполненный ордер)
+        # ВАЖНО: Биржа Polymarket строго требует минимум 5 контрактов (Size >= 5) для лимитных ордеров!
         if shares >= 5.0:
-            for o_type in (OrderType.FAK, OrderType.GTC):
+            for o_type in (OrderType.FAK,):
                 for use_v3 in (prefer_v3, not prefer_v3):
                     try:
                         id_kwargs = {"position_id": token_id} if use_v3 else {"token_id": token_id}
@@ -763,9 +842,16 @@ def execute_market_buy(
                             side="BUY",
                         )
                         resp2 = client.create_and_post_order(order_args, order_type=o_type)
-                        if isinstance(resp2, dict) and (resp2.get("success") or (resp2.get("orderID") and not resp2.get("errorMsg"))):
+                        if _is_clob_order_success(resp2):
                             order_id = str(resp2.get("orderID", "OK"))
                             return True, order_id, resp2
+                        err_msg2 = _extract_clob_error(resp2)
+                        last_sub_err = err_msg2
+                        logger.info(f"Попытка покупки ({o_type}, v3={use_v3}) отклонена: {err_msg2}")
+                        if use_v3 == prefer_v3 and _is_exchange_version_hash_mismatch(err_msg2):
+                            prefer_v3 = not prefer_v3
+                            logger.info(f"Переключаю схему подписи лимитной покупки на v3={prefer_v3}...")
+                            continue
                         break
                     except Exception as e_sub:
                         logger.info(f"Попытка покупки ({o_type}, v3={use_v3}) завершилась: {e_sub}")
@@ -779,7 +865,7 @@ def execute_market_buy(
             min_req_usd = round(5.0 * safe_max_price, 2)
             return False, f"Объем ордера ({shares:.2f} шт.) ниже биржевого минимума Polymarket (нужно от 5 шт.). Для покупки по цене {safe_max_price*100:.0f}¢ требуется баланс от ${min_req_usd:.2f} USDC", {}
 
-        return False, f"Биржа отклонила покупку ({locals().get('last_sub_err', 'нет ликвидности')})", {}
+        return False, f"Биржа отклонила покупку ({last_sub_err or 'нет ликвидности'})", {}
 
     except Exception as e:
         logger.error(f"Критическая ошибка исполнения автопокупки: {e}", exc_info=True)

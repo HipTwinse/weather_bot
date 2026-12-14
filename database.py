@@ -3,11 +3,25 @@
 Работает полностью автономно, безопасно и бесплатно (Zero-Cost).
 """
 
+import asyncio
+import os
 import sqlite3
 from pathlib import Path
 from typing import List, Dict, Any, Optional
+import weakref
 
 DB_PATH = Path(__file__).resolve().parent / "positions.db"
+_TRADE_SYNC_LOCKS: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock]" = weakref.WeakKeyDictionary()
+
+
+def get_trade_sync_lock() -> asyncio.Lock:
+    """Возвращает per-loop блокировку для сериализации автопокупки, автопродажи и синхронизации позиций."""
+    loop = asyncio.get_running_loop()
+    lock = _TRADE_SYNC_LOCKS.get(loop)
+    if lock is None:
+        lock = asyncio.Lock()
+        _TRADE_SYNC_LOCKS[loop] = lock
+    return lock
 
 
 def init_db() -> None:
@@ -158,7 +172,7 @@ def init_db() -> None:
                         if valid:
                             use_addr = derived_addr or (wallet_addr or "")
                             proxy = resolve_polymarket_proxy(use_addr) or use_addr
-                            sig = 1 if (proxy and proxy.lower() != use_addr.lower()) else 0
+                            sig = 3 if (proxy and proxy.lower() != use_addr.lower()) else 0
                             cursor.execute("""
                                 INSERT INTO user_wallets (user_id, private_key, wallet_address, proxy_address, signature_type, trading_mode, updated_at)
                                 VALUES (?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
@@ -175,7 +189,7 @@ def init_db() -> None:
                 elif wallet_addr:
                     cursor.execute("""
                         INSERT INTO user_wallets (user_id, private_key, wallet_address, proxy_address, signature_type, trading_mode, updated_at)
-                        VALUES (?, '', ?, '', 1, ?, CURRENT_TIMESTAMP)
+                        VALUES (?, '', ?, '', 3, ?, CURRENT_TIMESTAMP)
                         ON CONFLICT(user_id) DO NOTHING
                     """, (int(admin_id), str(wallet_addr).strip(), admin_mode))
                 conn.commit()

@@ -30,6 +30,7 @@ from datetime import datetime, timedelta
 import gc
 import html
 import logging
+import math
 import os
 import re
 import time
@@ -54,6 +55,7 @@ from database import (
     get_trading_mode,
     get_user_positions,
     get_user_positions_split,
+    get_position_by_id,
     get_trading_stats,
     is_position_closed_today,
     record_daily_action,
@@ -62,6 +64,7 @@ from database import (
     get_paper_balance,
     get_city_daily_summary,
     get_closed_positions_by_session,
+    get_trade_sync_lock,
 )
 from noaa_service import get_noaa_package, get_metar_batch
 from openmeteo_service import fetch_openmeteo_forecast
@@ -1485,9 +1488,25 @@ async def check_and_execute_auto_sell(
     Проверяет триггеры умного выхода (Трейлинг-тейк, Погодный парашют, Тайм-стоп)
     и при их срабатывании автоматически исполняет продажу на Polymarket CLOB.
     """
+    async with get_trade_sync_lock():
+        return await _check_and_execute_auto_sell_impl(bot, city_data, pos)
+
+
+async def _check_and_execute_auto_sell_impl(
+    bot: Bot,
+    city_data: Dict[str, Any],
+    pos: Dict[str, Any],
+) -> Optional[str]:
     user_id = pos.get("user_id")
     if not user_id:
         return None
+
+    # Повторно проверяем статус в БД после захвата блокировки, чтобы исключить двойную продажу
+    pos_id = pos.get("id")
+    if pos_id is not None:
+        fresh_pos = await asyncio.to_thread(get_position_by_id, pos_id)
+        if fresh_pos is not None and fresh_pos.get("status") != "OPEN":
+            return None
 
     wallet = await asyncio.to_thread(get_user_wallet, user_id)
 
@@ -1695,6 +1714,7 @@ async def check_and_execute_auto_sell(
         wallet["private_key"],
         token_id,
         proxy_addr,
+        sig_type,
     )
     if shares <= 0:
         shares = float(pos.get("shares") or 5.0)
@@ -1880,6 +1900,15 @@ async def check_and_execute_auto_buy(
     При include_standby=True дополнительно опрашивает резервные города (Сеул RKSI, Анкара LTAC)
     и включает их в отбор, если на Polymarket есть активный стакан котировок.
     """
+    async with get_trade_sync_lock():
+        await _check_and_execute_auto_buy_impl(bot, cities_metrics, include_standby=include_standby)
+
+
+async def _check_and_execute_auto_buy_impl(
+    bot: Bot,
+    cities_metrics: List[Dict[str, Any]],
+    include_standby: bool = False,
+) -> None:
     # Круглосуточный режим: каждая метеостанция фильтруется по собственному местному солнечному окну (LT)
 
     all_metrics = list(cities_metrics)
@@ -2235,10 +2264,13 @@ async def check_and_execute_auto_buy(
 
             # 1. Реальная сделка на Polymarket CLOB
             if mode == "REAL" and is_top_pick and has_pk and is_ai_approved:
-                buy_max_price = min(0.66, (cand["price_cents"] + 4.0) / 100.0)
-                min_5_with_slippage = round(5.0 * buy_max_price, 2)
+                buy_max_price = round(min(0.66, (cand["price_cents"] + 4.0) / 100.0), 2)
+                min_5_with_slippage = round(math.ceil(5.0 * buy_max_price * 100.0) / 100.0, 2)
                 exec_amount_usd = trade_cost
-                if exec_amount_usd < min_5_with_slippage and free_cash >= min_5_with_slippage:
+                can_bump_to_5 = free_cash >= min_5_with_slippage and (
+                    effective_balance < 5.0 or (open_allocated + min_5_with_slippage) <= (effective_balance * 0.50 + 1e-6)
+                )
+                if exec_amount_usd < min_5_with_slippage and can_bump_to_5:
                     exec_amount_usd = min_5_with_slippage
 
                 success, order_id, resp = await asyncio.to_thread(
@@ -2251,6 +2283,16 @@ async def check_and_execute_auto_buy(
                     signature_type=sig_type,
                 )
                 if success:
+                    recorded_shares = (
+                        max(shares, round(exec_amount_usd / buy_max_price, 2))
+                        if exec_amount_usd > trade_cost
+                        else shares
+                    )
+                    recorded_cost = (
+                        round(recorded_shares * (cand["price_cents"] / 100.0), 2)
+                        if exec_amount_usd > trade_cost
+                        else trade_cost
+                    )
                     await asyncio.to_thread(
                         add_position,
                         uid,
@@ -2258,19 +2300,19 @@ async def check_and_execute_auto_buy(
                         cand["outcomes"],
                         cand["target_date"],
                         cand["price_cents"],
-                        shares,
+                        recorded_shares,
                         cand["token_id"],
                         0,  # is_paper = 0
                         cand["conf_score"],
                     )
-                    open_allocated += trade_cost
-                    free_cash -= trade_cost
+                    open_allocated += recorded_cost
+                    free_cash = max(0.0, free_cash - recorded_cost)
                     await asyncio.to_thread(
                         record_daily_action,
                         uid, "BUY_REAL", cand["icao"], cand["outcomes"], cand["price_cents"],
                         {
-                            "amount_usd": trade_cost,
-                            "shares": shares,
+                            "amount_usd": recorded_cost,
+                            "shares": recorded_shares,
                             "risk_pct": risk_pct,
                             "conf_score": cand["conf_score"],
                             "conf_label": cand["conf_label"],
@@ -2292,7 +2334,7 @@ async def check_and_execute_auto_buy(
                         f"• <b>Цена входа:</b> <b>{cand['price_cents']:.0f}¢</b>\n"
                         f"{lag_line}"
                         f"• <b>Баланс кошелька:</b> <b>${effective_balance:.2f} USDC</b> (свободно: <b>${free_cash:.2f} USDC</b>)\n"
-                        f"• <b>Сайз позиции:</b> <b>${trade_cost:.2f} USDC</b> (доля: <b>{risk_pct}%</b> от баланса | ~{shares:.2f} шт.)\n"
+                        f"• <b>Сайз позиции:</b> <b>${recorded_cost:.2f} USDC</b> (доля: <b>{risk_pct}%</b> от баланса | ~{recorded_shares:.2f} шт.)\n"
                         f"• <b>Рейтинг надежности:</b> {cand['conf_label']} (<b>{cand['conf_score']:.0f}/100</b>)\n"
                         f"• <b>AI-валидация:</b> 🟢 <b>ОДОБРЕНО НЕЙРОСЕТЬЮ</b> (<i>{ai_reason}</i>)\n\n"
                         f"<b>Факторы выбора:</b>\n{reasons_str}\n\n"

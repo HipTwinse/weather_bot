@@ -113,8 +113,9 @@ def export_state_payload() -> str:
             """).fetchall()
         ]
 
-    # Динамический контроль размера под жесткий лимит сообщения Telegram (4096 символов)
-    for max_act, max_cl, max_dyn in [(40, 25, 50), (25, 20, 30), (15, 15, 15), (0, 10, 0)]:
+    # Динамический контроль размера под жесткий лимит сообщения Telegram (4096 символов).
+    # Сначала сбрасываем тяжелую почасовую динамику станций, чтобы не терять журнал сделок (daily_actions).
+    for max_act, max_cl, max_dyn in [(40, 25, 40), (25, 20, 20), (20, 15, 0), (12, 12, 0), (6, 10, 0), (3, 10, 0), (0, 10, 0), (0, 5, 0), (0, 0, 0)]:
         sub_actions = actions[:max_act]
         sub_positions = open_pos + closed_pos[:max_cl]
         sub_dynamics = city_dynamics[:max_dyn]

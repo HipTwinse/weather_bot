@@ -55,6 +55,7 @@ from database import (
     generate_daily_audit_report,
     get_paper_balance,
     set_paper_deposit,
+    get_trade_sync_lock,
 )
 from clob_trader import (
     validate_private_key,
@@ -1032,7 +1033,12 @@ async def sync_user_polymarket_positions(user_id: int) -> int:
     Автоматически сканирует открытые погодные позиции пользователя на Polymarket
     и синхронизирует их в positions.db для радарного контроля и своевременного выхода.
     """
-    wallet = get_user_wallet(user_id)
+    async with get_trade_sync_lock():
+        return await _sync_user_polymarket_positions_impl(user_id)
+
+
+async def _sync_user_polymarket_positions_impl(user_id: int) -> int:
+    wallet = await asyncio.to_thread(get_user_wallet, user_id)
     if not wallet:
         return 0
 
@@ -1056,7 +1062,29 @@ async def sync_user_polymarket_positions(user_id: int) -> int:
         if not isinstance(positions_data, list):
             return 0
 
-        existing_positions = get_user_positions(user_id)
+        existing_positions = list(await asyncio.to_thread(get_user_positions, user_id))
+
+        def _db_upgrade_or_update(pos_id: int, new_shares: float, new_tid: str, new_entry: Optional[float], to_real: bool) -> None:
+            import sqlite3
+            from database import DB_PATH
+            with sqlite3.connect(DB_PATH) as conn:
+                if to_real:
+                    if new_entry is not None:
+                        conn.cursor().execute(
+                            "UPDATE user_positions SET is_paper = 0, shares = ?, token_id = ?, entry_price = ? WHERE id = ?",
+                            (new_shares, new_tid, new_entry, pos_id)
+                        )
+                    else:
+                        conn.cursor().execute(
+                            "UPDATE user_positions SET is_paper = 0, shares = ?, token_id = ? WHERE id = ?",
+                            (new_shares, new_tid, pos_id)
+                        )
+                else:
+                    conn.cursor().execute(
+                        "UPDATE user_positions SET shares = ?, token_id = ? WHERE id = ?",
+                        (new_shares, new_tid, pos_id)
+                    )
+                conn.commit()
 
         for item in positions_data:
             title = item.get("title", "")
@@ -1068,6 +1096,9 @@ async def sync_user_polymarket_positions(user_id: int) -> int:
             # Пропускаем уже закрытые рынки или нулевые балансы
             if redeemable or size <= 0 or "highest temperature" not in title.lower():
                 continue
+
+            outcome_label = str(item.get("outcome") or "Yes").strip().lower()
+            token_id = str(item.get("token_id") or item.get("asset") or "")
 
             detected_icao = _detect_city_icao(title)
             if not detected_icao:
@@ -1081,33 +1112,52 @@ async def sync_user_polymarket_positions(user_id: int) -> int:
             target_date = item.get("end_date") or item.get("endDate") or datetime.now().strftime("%Y-%m-%d")
             raw_avg_price = item.get("avg_price") if item.get("avg_price") is not None else (item.get("avgPrice") or 0.0)
             entry_price = round(float(raw_avg_price or 0.0) * 100.0, 1)
-            token_id = str(item.get("token_id") or item.get("asset") or "")
 
-            # Проверяем, есть ли уже такая активная сделка в базе или она была закрыта сегодня
-            matching_pos = next(
-                (p for p in existing_positions
-                 if p.get("icao") == detected_icao
-                 and p.get("target_date") == target_date
-                 and str(p.get("outcomes")).replace(" ", "") == outcomes_str),
-                None
+            # Сначала ищем по token_id (с приоритетом реальной сделки), затем по (icao, target_date, outcomes_str) для Yes-контрактов
+            ordered_existing = sorted(existing_positions, key=lambda x: int(bool(x.get("is_paper"))))
+            matching_pos = None
+            if token_id:
+                matching_pos = next((p for p in ordered_existing if str(p.get("token_id") or "") == token_id), None)
+            if matching_pos is None:
+                if outcome_label != "yes":
+                    continue
+                matching_pos = next(
+                    (p for p in ordered_existing
+                     if p.get("icao") == detected_icao
+                     and p.get("target_date") == target_date
+                     and str(p.get("outcomes")).replace(" ", "") == outcomes_str),
+                    None
+                )
+
+            was_closed_today = await asyncio.to_thread(
+                is_position_closed_today, user_id, detected_icao, outcomes_str, target_date, only_real=True
             )
-            was_closed_today = is_position_closed_today(user_id, detected_icao, outcomes_str, target_date)
 
             if matching_pos:
-                # Если позиция числилась бумажной, но обнаружена реально на кошельке — переводим в боевые
+                cur_tid = str(matching_pos.get("token_id") or "")
+                use_tid = token_id or cur_tid
                 if matching_pos.get("is_paper"):
-                    import sqlite3
-                    from database import DB_PATH
-                    with sqlite3.connect(DB_PATH) as conn:
-                        conn.cursor().execute(
-                            "UPDATE user_positions SET is_paper = 0, shares = ?, token_id = ?, entry_price = ? WHERE id = ?",
-                            (size, token_id, entry_price, matching_pos["id"])
-                        )
-                        conn.commit()
+                    use_entry = entry_price if entry_price > 0 else None
+                    await asyncio.to_thread(_db_upgrade_or_update, matching_pos["id"], size, use_tid, use_entry, True)
+                    matching_pos["is_paper"] = 0
+                    matching_pos["shares"] = size
+                    matching_pos["token_id"] = use_tid
+                    if use_entry is not None:
+                        matching_pos["entry_price"] = use_entry
                     synced_count += 1
                     logger.info(f"🔄 Бумажная позиция {detected_icao} {outcomes_str} переведена в боевые (найдена на кошельке)")
+                else:
+                    cur_shares = float(matching_pos.get("shares") or 0.0)
+                    if abs(cur_shares - size) > 0.05 or (use_tid and cur_tid != use_tid):
+                        await asyncio.to_thread(_db_upgrade_or_update, matching_pos["id"], size, use_tid, None, False)
+                        matching_pos["shares"] = size
+                        matching_pos["token_id"] = use_tid
+                        synced_count += 1
             elif not was_closed_today:
-                add_position(
+                if outcome_label != "yes":
+                    continue
+                new_id = await asyncio.to_thread(
+                    add_position,
                     user_id=user_id,
                     icao=detected_icao,
                     outcomes=outcomes_str,
@@ -1117,6 +1167,16 @@ async def sync_user_polymarket_positions(user_id: int) -> int:
                     token_id=token_id,
                     is_paper=0,
                 )
+                existing_positions.append({
+                    "id": new_id,
+                    "icao": detected_icao,
+                    "outcomes": outcomes_str,
+                    "target_date": target_date,
+                    "entry_price": entry_price,
+                    "shares": size,
+                    "token_id": token_id,
+                    "is_paper": 0,
+                })
                 synced_count += 1
                 logger.info(f"✅ Автосинхронизирована позиция {detected_icao} {outcomes_str} для пользователя {user_id}")
 
@@ -2269,6 +2329,7 @@ async def process_del_pos_callback(callback: CallbackQuery):
                     wallet["private_key"],
                     token_id,
                     proxy_addr,
+                    sig_type,
                 )
                 sell_amount = token_balance if token_balance > 0 else shares
                 if sell_amount > 0:

@@ -372,3 +372,254 @@ def test_clob_connectivity_auto_fallback_from_broken_proxy():
         clob_trader._PROXY_DISABLED_BY_FALLBACK = orig_disabled
         clob_trader._CLOB_CONN_CACHE.clear()
         clob_trader._CLOB_CONN_CACHE.update(orig_cache)
+
+
+def test_query_onchain_token_balance_v2_fallback_on_zero_ctf():
+    from clob_trader import query_onchain_token_balance
+
+    rpc_zero = mock.MagicMock()
+    rpc_zero.status_code = 200
+    rpc_zero.json.return_value = {"id": 1, "jsonrpc": "2.0", "result": "0x" + ("0" * 64)}
+
+    v2_resp = mock.MagicMock()
+    v2_resp.status_code = 200
+    v2_resp.json.return_value = {
+        "data": [{"token_id": "999999", "current_size": 5.0}],
+        "pagination": {"limit": 500, "offset": 0, "has_more": False, "next_cursor": None},
+    }
+
+    with mock.patch("clob_trader.requests.post", return_value=rpc_zero) as mock_post, \
+         mock.patch("clob_trader.requests.get", return_value=v2_resp):
+        bal = query_onchain_token_balance("0x1111111111111111111111111111111111111111", "999999")
+
+    assert bal == 5.0
+    assert mock_post.call_count == 1
+
+
+def test_execute_market_sell_uses_book_price_and_blocks_one_cent_gtc():
+    import clob_trader
+    from eth_account import Account
+    from py_clob_client_v2 import OrderType
+
+    dummy_pk = Account.create().key.hex()
+    captured_market_prices = []
+    captured_order_types = []
+
+    fake_client = mock.MagicMock()
+    fake_client.get_tick_size.return_value = 0.01
+    fake_client.calculate_market_price.return_value = 0.75
+
+    def fake_create_market_order(args):
+        captured_market_prices.append(args.price)
+        return {"signed": True}
+
+    fake_client.create_market_order.side_effect = fake_create_market_order
+    fake_client.post_order.return_value = {"success": True, "orderID": "ord_sell_1"}
+
+    with mock.patch("clob_trader.ensure_clob_proxy"), \
+         mock.patch("clob_trader.ClobClient", return_value=fake_client), \
+         mock.patch("clob_trader._derive_and_set_api_creds", return_value=True):
+        ok, oid, _ = clob_trader.execute_market_sell(
+            dummy_pk,
+            "123456",
+            5.0,
+            worst_price=0.01,
+            proxy_address="0x2222222222222222222222222222222222222222",
+            signature_type=3,
+        )
+
+    assert ok is True
+    assert oid == "ord_sell_1"
+    assert len(captured_market_prices) == 1
+    assert captured_market_prices[0] == 0.73
+
+    # When FOK raises "no match", fallback reads best bid directly (NOT lowest stub bid) and uses FAK (never GTC)
+    fake_client2 = mock.MagicMock()
+    fake_client2.get_tick_size.return_value = 0.01
+    fake_client2.calculate_market_price.side_effect = RuntimeError("no match")
+    fake_client2.get_order_book.return_value = {
+        "bids": [{"price": "0.03", "size": "100"}, {"price": "0.62", "size": "3"}]
+    }
+    captured_best_bid_prices = []
+
+    def fake_create_market_order2(args):
+        captured_best_bid_prices.append(args.price)
+        return {"signed": True}
+
+    fake_client2.create_market_order.side_effect = fake_create_market_order2
+    fake_client2.post_order.side_effect = [
+        {"success": False, "errorMsg": "signature does not match order hash"},
+        {"success": True, "orderID": "ord_sell_v2"},
+    ]
+
+    with mock.patch("clob_trader.ensure_clob_proxy"), \
+         mock.patch("clob_trader.ClobClient", return_value=fake_client2), \
+         mock.patch("clob_trader._derive_and_set_api_creds", return_value=True):
+        ok2, oid2, _ = clob_trader.execute_market_sell(
+            dummy_pk,
+            "123456",
+            5.0,
+            worst_price=0.01,
+            proxy_address="0x2222222222222222222222222222222222222222",
+            signature_type=3,
+        )
+
+    assert ok2 is True
+    assert oid2 == "ord_sell_v2"
+    assert captured_best_bid_prices == [0.60, 0.60]
+
+    # When orderbook lookup fails completely, OrderArgs fallback must NEVER place a GTC order
+    fake_client3 = mock.MagicMock()
+    fake_client3.get_tick_size.return_value = 0.01
+    fake_client3.calculate_market_price.side_effect = RuntimeError("no match")
+    fake_client3.get_order_book.return_value = {"bids": []}
+    fake_client3.create_market_order.side_effect = RuntimeError("no liquid bid")
+
+    def fake_create_and_post(args, order_type=None):
+        captured_order_types.append((order_type, args.price))
+        return {"success": False, "errorMsg": "no match"}
+
+    fake_client3.create_and_post_order.side_effect = fake_create_and_post
+
+    with mock.patch("clob_trader.ensure_clob_proxy"), \
+         mock.patch("clob_trader.ClobClient", return_value=fake_client3), \
+         mock.patch("clob_trader._derive_and_set_api_creds", return_value=True):
+        ok3, _, _ = clob_trader.execute_market_sell(
+            dummy_pk,
+            "123456",
+            5.0,
+            worst_price=0.01,
+            proxy_address="0x2222222222222222222222222222222222222222",
+            signature_type=3,
+        )
+
+    assert ok3 is False
+    assert captured_order_types and all(ot == OrderType.FAK for ot, _ in captured_order_types)
+
+
+def test_execute_market_buy_respects_max_price():
+    import clob_trader
+    from eth_account import Account
+
+    dummy_pk = Account.create().key.hex()
+    captured = []
+
+    # 1. Book price 0.65 > max_price 0.47 -> must abort without posting
+    fake_client_high = mock.MagicMock()
+    fake_client_high.get_tick_size.return_value = 0.01
+    fake_client_high.calculate_market_price.return_value = 0.65
+
+    with mock.patch("clob_trader.ensure_clob_proxy"), \
+         mock.patch("clob_trader.ClobClient", return_value=fake_client_high), \
+         mock.patch("clob_trader._derive_and_set_api_creds", return_value=True):
+        ok_high, err_high, _ = clob_trader.execute_market_buy(
+            dummy_pk,
+            "123456",
+            amount_usd=2.35,
+            max_price=0.47,
+            proxy_address="0x2222222222222222222222222222222222222222",
+            signature_type=3,
+        )
+
+    assert ok_high is False
+    assert "выше лимита" in err_high
+    fake_client_high.post_order.assert_not_called()
+
+    # 2. Book price 0.41 <= max_price 0.435 -> snaps down to 0.43 and posts
+    fake_client_ok = mock.MagicMock()
+    fake_client_ok.get_tick_size.return_value = 0.01
+    fake_client_ok.calculate_market_price.return_value = 0.41
+
+    def fake_create_market_order(args):
+        captured.append(args.price)
+        return {"signed": True}
+
+    fake_client_ok.create_market_order.side_effect = fake_create_market_order
+    fake_client_ok.post_order.return_value = {"success": True, "orderID": "ord_buy_1"}
+
+    with mock.patch("clob_trader.ensure_clob_proxy"), \
+         mock.patch("clob_trader.ClobClient", return_value=fake_client_ok), \
+         mock.patch("clob_trader._derive_and_set_api_creds", return_value=True):
+        ok, oid, _ = clob_trader.execute_market_buy(
+            dummy_pk,
+            "123456",
+            amount_usd=2.35,
+            max_price=0.435,
+            proxy_address="0x2222222222222222222222222222222222222222",
+            signature_type=3,
+        )
+
+    assert ok is True
+    assert oid == "ord_buy_1"
+    assert captured == [0.43]
+
+
+def test_wallet_sync_updates_drifted_real_shares():
+    from handlers import sync_user_polymarket_positions
+
+    test_uid = 888123004
+    save_user_wallet(test_uid, "dummy_key", "0x1111111111111111111111111111111111111111", "0x2222222222222222222222222222222222222222")
+    with sqlite3.connect(DB_PATH) as conn:
+        conn.cursor().execute("DELETE FROM user_positions WHERE user_id = ?", (test_uid,))
+        conn.commit()
+
+    paper_id = add_position(test_uid, "RKSI", "9°C", "2026-12-14", 43.0, 2.5, "tok_rksi_9", is_paper=1)
+    real_id = add_position(test_uid, "RKSI", "9°C", "2026-12-14", 43.0, 3.0, "tok_rksi_9", is_paper=0)
+    paper_upgrade_id = add_position(test_uid, "LEMD", "12°C", "2026-12-14", 35.0, 2.5, "tok_lemd_12", is_paper=1)
+
+    fake_v2_payload = {
+        "data": [
+            {
+                "title": "Will the highest temperature in Seoul (Incheon) be 9°C on December 14?",
+                "outcome": "Yes",
+                "current_size": 5.0,
+                "redeemable": False,
+                "status": "OPEN",
+                "end_date": "2026-12-14",
+                "avg_price": 0.43,
+                "token_id": "tok_rksi_9",
+            },
+            {
+                "title": "Will the highest temperature in Madrid be 12°C on December 14?",
+                "outcome": "Yes",
+                "current_size": 5.0,
+                "redeemable": False,
+                "status": "OPEN",
+                "end_date": "2026-12-14",
+                "avg_price": 0.0,
+                "token_id": "tok_lemd_12",
+            },
+            {
+                "title": "Will the highest temperature in London be 8°C on December 14?",
+                "outcome": "No",
+                "current_size": 5.0,
+                "redeemable": False,
+                "status": "OPEN",
+                "end_date": "2026-12-14",
+                "avg_price": 0.50,
+                "token_id": "tok_eglc_8_no",
+            },
+        ],
+    }
+
+    async def run_sync():
+        with mock.patch("aiohttp.ClientSession.get") as mock_get:
+            mock_resp = mock.AsyncMock()
+            mock_resp.status = 200
+            mock_resp.json = mock.AsyncMock(return_value=fake_v2_payload)
+            mock_get.return_value.__aenter__.return_value = mock_resp
+            await sync_user_polymarket_positions(test_uid)
+
+    asyncio.run(run_sync())
+    real_pos, paper_pos = get_user_positions_split(test_uid)
+    rksi_real = next((p for p in real_pos if p["id"] == real_id), None)
+    lemd_real = next((p for p in real_pos if p["id"] == paper_upgrade_id), None)
+    assert rksi_real is not None and rksi_real["shares"] == 5.0
+    assert lemd_real is not None and lemd_real["entry_price"] == 35.0 and lemd_real["shares"] == 5.0
+    assert len(real_pos) == 2
+    assert len(paper_pos) == 1 and paper_pos[0]["id"] == paper_id and paper_pos[0]["shares"] == 2.5
+
+    delete_user_wallet(test_uid)
+    with sqlite3.connect(DB_PATH) as conn:
+        conn.cursor().execute("DELETE FROM user_positions WHERE user_id = ?", (test_uid,))
+        conn.commit()
