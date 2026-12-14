@@ -506,6 +506,20 @@ def get_token_balance(
     return 0.0
 
 
+def _is_exchange_version_hash_mismatch(err: Any) -> bool:
+    """Определяет ошибку несовпадения домена подписи Exchange V2/V3 на Polymarket."""
+    msg = str(err or "").lower()
+    return any(
+        marker in msg
+        for marker in (
+            "signature does not match order hash",
+            "invalid poly_1271 signature",
+            "invalid poly_gnosis_safe signature",
+            "invalid poly_proxy signature",
+        )
+    )
+
+
 def execute_market_sell(
     raw_key: str,
     token_id: str,
@@ -571,40 +585,60 @@ def execute_market_sell(
         except Exception:
             pass
 
-        for m_type in (OrderType.FOK, OrderType.FAK):
-            try:
-                market_args = MarketOrderArgs(
-                    token_id=token_id,
-                    amount=round(shares, 2),
-                    side="SELL",
-                    price=target_sell_price,
-                    order_type=m_type,
-                )
-                signed_order = client.create_market_order(market_args)
-                resp = client.post_order(signed_order, m_type)
-                if isinstance(resp, dict) and (resp.get("success") or (resp.get("orderID") and not resp.get("errorMsg"))):
-                    order_id = str(resp.get("orderID", "OK"))
-                    return True, order_id, resp
-            except Exception as e1:
-                logger.info(f"MarketOrder ({m_type}) на продажу не сработал ({e1})...")
+        # Все новые рынки Polymarket (Protocol V2) подписываются через position_id (Exchange V3).
+        # Если рынок окажется старого образца (Exchange V2), автоматически откатываемся на token_id.
+        prefer_v3 = True
 
-        # Способ 2: Агрессивный ордер OrderArgs V2 (только если объем >= 5 долей)
-        if shares >= 5.0:
-            order_args = OrderArgs(
-                token_id=token_id,
-                price=safe_worst_price,
-                size=round(shares, 2),
-                side="SELL",
-            )
-            for o_type in (OrderType.FAK, OrderType.GTC):
+        for m_type in (OrderType.FOK, OrderType.FAK):
+            for use_v3 in (prefer_v3, not prefer_v3):
                 try:
-                    resp2 = client.create_and_post_order(order_args, order_type=o_type)
-                    if isinstance(resp2, dict) and (resp2.get("success") or (resp2.get("orderID") and not resp2.get("errorMsg"))):
-                        order_id = str(resp2.get("orderID", "OK"))
-                        return True, order_id, resp2
-                except Exception as e_sub:
-                    logger.info(f"Попытка продажи ({o_type}) завершилась: {e_sub}")
-                    last_sub_err = e_sub
+                    id_kwargs = {"position_id": token_id} if use_v3 else {"token_id": token_id}
+                    market_args = MarketOrderArgs(
+                        **id_kwargs,
+                        amount=round(shares, 2),
+                        side="SELL",
+                        price=target_sell_price,
+                        order_type=m_type,
+                    )
+                    signed_order = client.create_market_order(market_args)
+                    resp = client.post_order(signed_order, m_type)
+                    if isinstance(resp, dict) and (resp.get("success") or (resp.get("orderID") and not resp.get("errorMsg"))):
+                        order_id = str(resp.get("orderID", "OK"))
+                        return True, order_id, resp
+                    break
+                except Exception as e1:
+                    logger.info(f"MarketOrder ({m_type}, v3={use_v3}) на продажу не сработал ({e1})...")
+                    if use_v3 == prefer_v3 and _is_exchange_version_hash_mismatch(e1):
+                        prefer_v3 = not prefer_v3
+                        logger.info(f"Переключаю схему подписи продажи на v3={prefer_v3}...")
+                        continue
+                    break
+
+        # Способ 2: Агрессивный ордер OrderArgs V2/V3 (только если объем >= 5 долей)
+        if shares >= 5.0:
+            for o_type in (OrderType.FAK, OrderType.GTC):
+                for use_v3 in (prefer_v3, not prefer_v3):
+                    try:
+                        id_kwargs = {"position_id": token_id} if use_v3 else {"token_id": token_id}
+                        order_args = OrderArgs(
+                            **id_kwargs,
+                            price=safe_worst_price,
+                            size=round(shares, 2),
+                            side="SELL",
+                        )
+                        resp2 = client.create_and_post_order(order_args, order_type=o_type)
+                        if isinstance(resp2, dict) and (resp2.get("success") or (resp2.get("orderID") and not resp2.get("errorMsg"))):
+                            order_id = str(resp2.get("orderID", "OK"))
+                            return True, order_id, resp2
+                        break
+                    except Exception as e_sub:
+                        logger.info(f"Попытка продажи ({o_type}, v3={use_v3}) завершилась: {e_sub}")
+                        last_sub_err = e_sub
+                        if use_v3 == prefer_v3 and _is_exchange_version_hash_mismatch(e_sub):
+                            prefer_v3 = not prefer_v3
+                            logger.info(f"Переключаю схему подписи лимитной продажи на v3={prefer_v3}...")
+                            continue
+                        break
         else:
             return False, f"Объем остатка ({shares:.2f} шт.) ниже лимита биржи (минимум 5 шт.). Продажа микро-остатка доступна через веб-интерфейс Polymarket", {}
 
@@ -685,42 +719,62 @@ def execute_market_buy(
         except Exception as e_calc:
             logger.debug(f"Динамический расчет рыночной цены покупки: {e_calc}")
 
+        # Все новые рынки Polymarket (Protocol V2) подписываются через position_id (Exchange V3).
+        # Если рынок старого образца (Exchange V2), автоматически откатываемся на token_id.
+        prefer_v3 = True
+
         # Пробуем рыночное исполнение FOK, затем FAK со скользящим спредом
         for m_type in (OrderType.FOK, OrderType.FAK):
-            try:
-                market_args = MarketOrderArgs(
-                    token_id=token_id,
-                    amount=round(amount_usd, 2),
-                    side="BUY",
-                    price=target_market_price,
-                    order_type=m_type,
-                )
-                signed_order = client.create_market_order(market_args)
-                resp = client.post_order(signed_order, m_type)
-                if isinstance(resp, dict) and (resp.get("success") or (resp.get("orderID") and not resp.get("errorMsg"))):
-                    order_id = str(resp.get("orderID", "OK"))
-                    return True, order_id, resp
-            except Exception as e_mkt:
-                logger.info(f"MarketOrder ({m_type}) на покупку не сработал: {e_mkt}")
+            for use_v3 in (prefer_v3, not prefer_v3):
+                try:
+                    id_kwargs = {"position_id": token_id} if use_v3 else {"token_id": token_id}
+                    market_args = MarketOrderArgs(
+                        **id_kwargs,
+                        amount=round(amount_usd, 2),
+                        side="BUY",
+                        price=target_market_price,
+                        order_type=m_type,
+                    )
+                    signed_order = client.create_market_order(market_args)
+                    resp = client.post_order(signed_order, m_type)
+                    if isinstance(resp, dict) and (resp.get("success") or (resp.get("orderID") and not resp.get("errorMsg"))):
+                        order_id = str(resp.get("orderID", "OK"))
+                        return True, order_id, resp
+                    break
+                except Exception as e_mkt:
+                    logger.info(f"MarketOrder ({m_type}, v3={use_v3}) на покупку не сработал: {e_mkt}")
+                    if use_v3 == prefer_v3 and _is_exchange_version_hash_mismatch(e_mkt):
+                        prefer_v3 = not prefer_v3
+                        logger.info(f"Переключаю схему подписи покупки на v3={prefer_v3}...")
+                        continue
+                    break
 
-        # 2. Агрессивный лимитный ордер OrderArgs V2 на покупку (FAK / GTC)
+        # 2. Агрессивный лимитный ордер OrderArgs V2/V3 на покупку (FAK / GTC)
         # ВАЖНО: Биржа Polymarket строго требует минимум 5 контрактов (Size >= 5) для любых лимитных ордеров!
         if shares >= 5.0:
-            order_args = OrderArgs(
-                token_id=token_id,
-                price=safe_max_price,
-                size=shares,
-                side="BUY",
-            )
             for o_type in (OrderType.FAK, OrderType.GTC):
-                try:
-                    resp2 = client.create_and_post_order(order_args, order_type=o_type)
-                    if isinstance(resp2, dict) and (resp2.get("success") or (resp2.get("orderID") and not resp2.get("errorMsg"))):
-                        order_id = str(resp2.get("orderID", "OK"))
-                        return True, order_id, resp2
-                except Exception as e_sub:
-                    logger.info(f"Попытка покупки ({o_type}) завершилась: {e_sub}")
-                    last_sub_err = e_sub
+                for use_v3 in (prefer_v3, not prefer_v3):
+                    try:
+                        id_kwargs = {"position_id": token_id} if use_v3 else {"token_id": token_id}
+                        order_args = OrderArgs(
+                            **id_kwargs,
+                            price=safe_max_price,
+                            size=shares,
+                            side="BUY",
+                        )
+                        resp2 = client.create_and_post_order(order_args, order_type=o_type)
+                        if isinstance(resp2, dict) and (resp2.get("success") or (resp2.get("orderID") and not resp2.get("errorMsg"))):
+                            order_id = str(resp2.get("orderID", "OK"))
+                            return True, order_id, resp2
+                        break
+                    except Exception as e_sub:
+                        logger.info(f"Попытка покупки ({o_type}, v3={use_v3}) завершилась: {e_sub}")
+                        last_sub_err = e_sub
+                        if use_v3 == prefer_v3 and _is_exchange_version_hash_mismatch(e_sub):
+                            prefer_v3 = not prefer_v3
+                            logger.info(f"Переключаю схему подписи лимитной покупки на v3={prefer_v3}...")
+                            continue
+                        break
         else:
             min_req_usd = round(5.0 * safe_max_price, 2)
             return False, f"Объем ордера ({shares:.2f} шт.) ниже биржевого минимума Polymarket (нужно от 5 шт.). Для покупки по цене {safe_max_price*100:.0f}¢ требуется баланс от ${min_req_usd:.2f} USDC", {}
