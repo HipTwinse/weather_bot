@@ -1260,7 +1260,8 @@ def generate_daily_audit_report(date_str: str = "", user_id: int = 0) -> Tuple[s
             WHERE (user_id = ? OR ? = 0)
               AND status = 'CLOSED'
               AND (
-                  date(datetime(COALESCE(closed_at, created_at), '+10 hours')) = ?
+                  COALESCE(closed_at, created_at) >= datetime('now', '-24 hours')
+                  OR date(datetime(COALESCE(closed_at, created_at), '+10 hours')) = ?
                   OR target_date = ?
                   OR (
                       icao IN ('KLGA', 'KMIA', 'KORD', 'KJFK')

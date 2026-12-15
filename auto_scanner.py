@@ -760,8 +760,9 @@ _FORECAST_CACHE: Dict[str, Dict[str, Any]] = {}  # icao -> {"ts": float, "data":
 _NOAA_CACHE: Dict[str, Dict[str, Any]] = {}      # icao -> {"ts": float, "data": dict}
 _WEATHER_METRICS_CACHE: Dict[str, Dict[str, Any]] = {}
 
-# Таймер дебаунса для защиты от выбивания стопов маркетмейкером: pos_id -> timestamp_начала_падения
+# Таймеры дебаунса для защиты от выбивания стопов маркетмейкером: pos_id -> timestamp_начала_падения
 _POSITION_DROP_TRACKER: Dict[int, float] = {}
+_POSITION_HARD_DROP_TRACKER: Dict[int, float] = {}
 
 
 def _cleanup_memory_after_cycle() -> None:
@@ -1091,6 +1092,18 @@ def _calc_raw_priority_target(
             return ecm_val, f"ECMWF ({ecm_val:.1f}°C, Анкара)"
         return avg_peak, f"Консенсус ({avg_peak:.1f}°C)"
 
+    elif icao in ("KLGA", "KMIA", "KORD", "KJFK"):
+        # США: консенсус GFS + ECMWF + ICON (не полагаемся вслепую на один европейский ICON)
+        us_vals = sorted(v for v in (gfs_val, ecm_val, icon_val) if v is not None)
+        if len(us_vals) == 3:
+            val = round(us_vals[1], 1)
+            return val, f"US Медиана GFS/ECMWF/ICON ({val:.1f}°C)"
+        elif len(us_vals) == 2:
+            val = round(sum(us_vals) / 2.0, 1)
+            return val, f"US Консенсус ({val:.1f}°C)"
+        val = us_vals[0] if us_vals else avg_peak
+        return val, f"US Консенсус ({val:.1f}°C)"
+
     else:
         val = icon_val if icon_val is not None else avg_peak
         return val, f"ICON/Консенсус ({val:.1f}°C)"
@@ -1126,11 +1139,18 @@ def get_priority_target(
             else:
                 val = round(current_temp, 1)
                 reason = f"Факт дня ({val:.1f}°C, модели занизили)"
-        elif rate_val >= 0.6 and rem_h >= 1.5:
+        elif (
+            rate_val >= 0.6
+            and rem_h >= 1.5
+            and not is_blocking_rain_and_clouds(raw_metar)
+            and not has_real_low_cloud(raw_metar)
+            and not ((get_cloud_ceiling_ft(raw_metar) or 99999) <= 6500)
+        ):
             # Утренний разгон: текущая температура еще чуть ниже модели,
-            # но сильный утренний темп при активном солнце гарантированно выносит пик выше базовой цели
-            projected_rise = rate_val * min(rem_h, 2.5) * 0.7
-            projected_peak = round(current_temp + projected_rise, 1)
+            # но сильный утренний темп при отсутствии плотной низкой облачности выносит пик выше базовой цели.
+            # Ограничиваем экстраполяцию (+2.5°C от факта и не более +2.0°C выше моделей), чтобы избежать галлюцинаций.
+            projected_rise = min(2.5, rate_val * min(rem_h, 2.5) * 0.7)
+            projected_peak = min(round(current_temp + projected_rise, 1), round(val + 2.0, 1))
             if projected_peak >= val + 0.6:
                 val = projected_peak
                 reason = f"Утренний разгон ({val:.1f}°C, темп +{rate_val:.1f}°C/ч выносит выше моделей)"
@@ -1512,7 +1532,7 @@ async def _check_and_execute_auto_sell_impl(
 
     orderbook = city_data.get("orderbook", [])
     target_outcomes = pos.get("outcomes", "")
-    cur_price = get_current_outcome_price(orderbook, target_outcomes)
+    cur_price = get_current_outcome_price(orderbook, target_outcomes, token_id=pos.get("token_id"))
     token_id = pos.get("token_id") or get_outcome_token_id(orderbook, target_outcomes)
 
     # Резервный опрос прямой цены с Polymarket CLOB при отсутствии данных в стакане
@@ -1567,6 +1587,20 @@ async def _check_and_execute_auto_sell_impl(
         first_drop = None
         drop_duration = 0.0
 
+    # Дебаунс критического обвала стакана (>= 45% от цены входа, держится >= 45 секунд)
+    is_hard_drop_condition = (
+        entry_price > 0
+        and cur_price > 0
+        and cur_price < entry_price
+        and ((entry_price - cur_price) / entry_price) >= 0.45
+    )
+    if is_hard_drop_condition:
+        first_hard_drop = _POSITION_HARD_DROP_TRACKER.setdefault(pos_id, time.time())
+        hard_drop_duration = time.time() - first_hard_drop
+    else:
+        _POSITION_HARD_DROP_TRACKER.pop(pos_id, None)
+        hard_drop_duration = 0.0
+
     # Триггер А-0: Абсолютный Тейк-Профит (фиксация при супер-цене >= 75¢)
     if cur_price >= 75.0:
         trigger_reason = f"🚨 ТЕЙК-ПРОФИТ (ЦЕЛЬ ВЫШЕ 75¢): Цена в стакане {cur_price:.0f}¢, фиксация сверхприбыли"
@@ -1601,6 +1635,16 @@ async def _check_and_execute_auto_sell_impl(
     elif 12.5 <= local_time_val <= heating_cutoff and (rate_val < 0.4 and has_real_low_cloud(raw_metar) and (target_temp and temp_c and (target_temp - temp_c) >= 1.5)):
         trigger_reason = "🛑 ПОГОДНЫЙ ПАРАШЮТ: Затухание темпа под плотной облачностью"
 
+    # Триггер Д-0: Жесткий аварийный стоп-лосс (обвал >= 45% от входа держится >= 45 сек)
+    # Защищает депозит от катастрофического слива (-70%..-90%), даже если сводка METAR еще не успела обновиться.
+    elif is_hard_drop_condition and hard_drop_duration >= 45.0:
+        drop_cents = entry_price - cur_price
+        drop_pct = (drop_cents / entry_price) * 100
+        trigger_reason = (
+            f"🛑 ЖЁСТКИЙ АВАРИЙНЫЙ СТОП-ЛОСС (-{drop_cents:.0f}¢ / -{drop_pct:.0f}% держится {int(hard_drop_duration)}с): "
+            f"Защита капитала от глубокого обвала стакана"
+        )
+
     # Триггер Д: Умный стоп-лосс (сигнал стакана >= 12¢ или >= 25% держится >= 45 сек + МЕТЕО-ВЕРИФИКАЦИЯ)
     # Стакан используется как ранний сигнал тревоги, но финальный вердикт выносит только реальная погода.
     elif is_drop_condition and drop_duration >= 45.0:
@@ -1628,6 +1672,7 @@ async def _check_and_execute_auto_sell_impl(
         return None
 
     _POSITION_DROP_TRACKER.pop(pos_id, None)
+    _POSITION_HARD_DROP_TRACKER.pop(pos_id, None)
 
     is_paper = int(pos.get("is_paper") or 0)
     if is_paper:
@@ -1942,6 +1987,7 @@ async def _check_and_execute_auto_buy_impl(
         existing_positions = await asyncio.to_thread(get_user_positions, uid)
 
         candidates = []
+        seen_city_dates = set()
         for cm in all_metrics:
             if not cm:
                 continue
@@ -1954,6 +2000,9 @@ async def _check_and_execute_auto_buy_impl(
             local_hour = local_dt.hour if local_dt else 12
             local_time_val = (local_dt.hour + local_dt.minute / 60.0) if local_dt else 12.0
             target_date = local_dt.strftime("%Y-%m-%d") if local_dt else datetime.now().strftime("%Y-%m-%d")
+            if (icao, target_date) in seen_city_dates:
+                continue
+            seen_city_dates.add((icao, target_date))
             heating_cutoff, _ = get_seasonal_heating_cutoff(local_dt.month if local_dt else 10, icao=icao)
             rem_hours_str = cm.get("rem_hours_str", "")
             temp_c = cm.get("temp_c")
@@ -2049,11 +2098,14 @@ async def _check_and_execute_auto_buy_impl(
                 continue
 
             matched_item = None
+            best_temp_diff = 0.81
             for item in orderbook:
                 t_val = item.get("temp")
-                if t_val is not None and (t_val == target_strike or abs(t_val - target_strike) <= 0.8):
-                    matched_item = item
-                    break
+                if t_val is not None:
+                    diff = abs(t_val - target_strike)
+                    if diff < best_temp_diff:
+                        best_temp_diff = diff
+                        matched_item = item
 
             if not matched_item:
                 await asyncio.to_thread(
@@ -2151,6 +2203,25 @@ async def _check_and_execute_auto_buy_impl(
             open_allocated = p_bal["open_allocated_usd"]
             free_cash = p_bal["free_balance"]
 
+        opened_real_keys = {
+            (p.get("icao"), p.get("target_date"))
+            for p in existing_positions
+            if not p.get("is_paper") and p.get("status") == "OPEN"
+        }
+        opened_paper_keys = {
+            (p.get("icao"), p.get("target_date"))
+            for p in existing_positions
+            if p.get("is_paper") and p.get("status") == "OPEN"
+        }
+
+        async def _can_open_paper(cand_icao: str, cand_date: str) -> bool:
+            if (cand_icao, cand_date) in opened_paper_keys:
+                return False
+            closed_paper = await asyncio.to_thread(
+                is_position_closed_today, uid, cand_icao, None, cand_date, only_real=False
+            )
+            return not closed_paper
+
         for idx, cand in enumerate(candidates):
             # При разгоне микро-депозита (< $5.00) капитал концентрируется строго в топ-1 сделке
             if effective_balance < 5.0 and idx > 0:
@@ -2220,32 +2291,34 @@ async def _check_and_execute_auto_buy_impl(
                     uid, "SKIP", cand["icao"], cand["outcomes"], cand["price_cents"],
                     {"reason": f"AI-вето нейросети: {ai_reason}", "conf_score": cand["conf_score"]}
                 )
-                await asyncio.to_thread(
-                    add_position,
-                    uid,
-                    cand["icao"],
-                    cand["outcomes"],
-                    cand["target_date"],
-                    cand["price_cents"],
-                    shares,
-                    cand["token_id"],
-                    1,  # is_paper = 1
-                    cand["conf_score"],
-                )
-                open_allocated += trade_cost
-                await asyncio.to_thread(
-                    record_daily_action,
-                    uid, "BUY_PAPER", cand["icao"], cand["outcomes"], cand["price_cents"],
-                    {
-                        "amount_usd": trade_cost,
-                        "shares": shares,
-                        "risk_pct": risk_pct,
-                        "conf_score": cand["conf_score"],
-                        "conf_label": cand["conf_label"],
-                        "paper_reason": f"🛡️ ВЕТО НЕЙРОСЕТИ (Защита депозита): {ai_reason}",
-                        "reasons": cand["conf_reasons"],
-                    }
-                )
+                if await _can_open_paper(cand["icao"], cand["target_date"]):
+                    await asyncio.to_thread(
+                        add_position,
+                        uid,
+                        cand["icao"],
+                        cand["outcomes"],
+                        cand["target_date"],
+                        cand["price_cents"],
+                        shares,
+                        cand["token_id"],
+                        1,  # is_paper = 1
+                        cand["conf_score"],
+                    )
+                    opened_paper_keys.add((cand["icao"], cand["target_date"]))
+                    open_allocated += trade_cost
+                    await asyncio.to_thread(
+                        record_daily_action,
+                        uid, "BUY_PAPER", cand["icao"], cand["outcomes"], cand["price_cents"],
+                        {
+                            "amount_usd": trade_cost,
+                            "shares": shares,
+                            "risk_pct": risk_pct,
+                            "conf_score": cand["conf_score"],
+                            "conf_label": cand["conf_label"],
+                            "paper_reason": f"🛡️ ВЕТО НЕЙРОСЕТИ (Защита депозита): {ai_reason}",
+                            "reasons": cand["conf_reasons"],
+                        }
+                    )
                 veto_msg = (
                     f"🛡️ <b>НЕЙРОСЕТЬ ОТКЛОНИЛА СДЕЛКУ (ЗАЩИТА ДЕПОЗИТА)</b>\n\n"
                     f"• <b>Локация:</b> {cand['city_name']}\n"
@@ -2264,6 +2337,14 @@ async def _check_and_execute_auto_buy_impl(
 
             # 1. Реальная сделка на Polymarket CLOB
             if mode == "REAL" and is_top_pick and has_pk and is_ai_approved:
+                # Строгая защита от дублирования реальной сделки по тому же городу и дате
+                if (cand["icao"], cand["target_date"]) in opened_real_keys:
+                    continue
+                already_closed_real = await asyncio.to_thread(
+                    is_position_closed_today, uid, cand["icao"], None, cand["target_date"], only_real=True
+                )
+                if already_closed_real:
+                    continue
                 buy_max_price = round(min(0.66, (cand["price_cents"] + 4.0) / 100.0), 2)
                 min_5_with_slippage = round(math.ceil(5.0 * buy_max_price * 100.0) / 100.0, 2)
                 exec_amount_usd = trade_cost
@@ -2305,6 +2386,7 @@ async def _check_and_execute_auto_buy_impl(
                         0,  # is_paper = 0
                         cand["conf_score"],
                     )
+                    opened_real_keys.add((cand["icao"], cand["target_date"]))
                     open_allocated += recorded_cost
                     free_cash = max(0.0, free_cash - recorded_cost)
                     await asyncio.to_thread(
@@ -2362,13 +2444,7 @@ async def _check_and_execute_auto_buy_impl(
                         await bot.send_message(uid, fail_msg, parse_mode="HTML")
                     except Exception:
                         pass
-                    has_paper_today = any(
-                        p.get("icao") == cand["icao"]
-                        and p.get("target_date") == cand["target_date"]
-                        and p.get("is_paper")
-                        for p in existing_positions
-                    )
-                    if not has_paper_today:
+                    if await _can_open_paper(cand["icao"], cand["target_date"]):
                         await asyncio.to_thread(
                             add_position,
                             uid,
@@ -2381,22 +2457,25 @@ async def _check_and_execute_auto_buy_impl(
                             1,  # is_paper = 1
                             cand["conf_score"],
                         )
-                    open_allocated += trade_cost
-                    await asyncio.to_thread(
-                        record_daily_action,
-                        uid, "BUY_PAPER", cand["icao"], cand["outcomes"], cand["price_cents"],
-                        {
-                            "amount_usd": trade_cost,
-                            "shares": shares,
-                            "risk_pct": risk_pct,
-                            "conf_score": cand["conf_score"],
-                            "conf_label": cand["conf_label"],
-                            "paper_reason": f"Отказ биржи: {err_text}",
-                            "reasons": cand["conf_reasons"],
-                        }
-                    )
+                        opened_paper_keys.add((cand["icao"], cand["target_date"]))
+                        open_allocated += trade_cost
+                        await asyncio.to_thread(
+                            record_daily_action,
+                            uid, "BUY_PAPER", cand["icao"], cand["outcomes"], cand["price_cents"],
+                            {
+                                "amount_usd": trade_cost,
+                                "shares": shares,
+                                "risk_pct": risk_pct,
+                                "conf_score": cand["conf_score"],
+                                "conf_label": cand["conf_label"],
+                                "paper_reason": f"Отказ биржи: {err_text}",
+                                "reasons": cand["conf_reasons"],
+                            }
+                        )
             # 2. Бумажная сделка
             else:
+                if not await _can_open_paper(cand["icao"], cand["target_date"]):
+                    continue
                 await asyncio.to_thread(
                     add_position,
                     uid,
@@ -2409,6 +2488,7 @@ async def _check_and_execute_auto_buy_impl(
                     1,  # is_paper = 1
                     cand["conf_score"],
                 )
+                opened_paper_keys.add((cand["icao"], cand["target_date"]))
                 open_allocated += trade_cost
                 free_cash = max(0.0, effective_balance - open_allocated)
                 if mode == "PAPER":

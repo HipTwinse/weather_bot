@@ -368,11 +368,20 @@ def parse_markets_orderbook(markets: List[Dict[str, Any]]) -> List[Dict[str, Any
     return parsed
 
 
-def get_current_outcome_price(orderbook: List[Dict[str, Any]], target_outcome_str: str) -> Optional[float]:
+def get_current_outcome_price(
+    orderbook: List[Dict[str, Any]],
+    target_outcome_str: str,
+    token_id: Optional[str] = None,
+) -> Optional[float]:
     """
     Ищет текущую цену в стакане для заданного пользователем исхода.
-    Сначала ищет по точному совпадению названия, затем по температуре (°C и °F).
+    Сначала ищет по точному token_id, затем по точному названию, затем по ближайшей температуре (°C и °F).
     """
+    if token_id:
+        for item in orderbook:
+            if item.get("token_id") and str(item.get("token_id")) == str(token_id):
+                return item["price_cents"]
+
     clean_target = target_outcome_str.strip().lower()
     for item in orderbook:
         if item.get("title", "").strip().lower() == clean_target:
@@ -382,19 +391,24 @@ def get_current_outcome_price(orderbook: List[Dict[str, Any]], target_outcome_st
     if target_num is None:
         return None
 
+    best_item = None
+    best_diff = 0.81
     for item in orderbook:
         for t_key in ("temp", "raw_temp"):
             val = item.get(t_key)
-            if val is not None and abs(val - target_num) < 0.6:
-                return item["price_cents"]
+            if val is not None:
+                diff = abs(val - target_num)
+                if diff < best_diff:
+                    best_diff = diff
+                    best_item = item
 
-    return None
+    return best_item["price_cents"] if best_item is not None else None
 
 
 def get_outcome_token_id(orderbook: List[Dict[str, Any]], target_outcome_str: str) -> Optional[str]:
     """
     Ищет token_id в разобранном стакане для заданного исхода.
-    Сначала ищет по точному совпадению названия, затем по температуре (°C и °F).
+    Сначала ищет по точному совпадению названия, затем по ближайшей температуре (°C и °F).
     """
     clean_target = target_outcome_str.strip().lower()
     for item in orderbook:
@@ -405,13 +419,18 @@ def get_outcome_token_id(orderbook: List[Dict[str, Any]], target_outcome_str: st
     if target_num is None:
         return None
 
+    best_item = None
+    best_diff = 0.81
     for item in orderbook:
         for t_key in ("temp", "raw_temp"):
             val = item.get(t_key)
-            if val is not None and abs(val - target_num) < 0.6:
-                return item.get("token_id")
+            if val is not None:
+                diff = abs(val - target_num)
+                if diff < best_diff:
+                    best_diff = diff
+                    best_item = item
 
-    return None
+    return best_item.get("token_id") if best_item is not None else None
 
 
 async def fetch_clob_token_price(token_id: str) -> Optional[float]:
