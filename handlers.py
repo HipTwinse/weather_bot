@@ -558,7 +558,8 @@ async def process_ai_city_callback(callback: CallbackQuery, state: FSMContext = 
             pnl_str = "+0%"
             entry_price = cur_price
 
-        target_temp = extract_temp_value(target_outcomes)
+        from polymarket_service import parse_strike_bounds_c
+        strike_low_c, strike_high_c, target_temp = parse_strike_bounds_c(target_outcomes)
         safe_outcomes = html.escape(str(target_outcomes))
         local_time_val = local_dt.hour + local_dt.minute / 60.0
 
@@ -569,8 +570,8 @@ async def process_ai_city_callback(callback: CallbackQuery, state: FSMContext = 
                 f"🚨 <b>ТЕЙК-ПРОФИТ (ВЫХОДИ ЛИМИТКОЙ)</b> — Цель импульса закрыта ({pnl_str}). "
                 f"До экспирации не сидеть! Сбрасывай страйк по лимитке в стакан прямо сейчас!"
             )
-        # 2. Тайм-Стоп: 13:30 LT
-        elif (local_time_val >= 13.5) and (target_temp and temp_c and temp_c < target_temp):
+        # 2. Тайм-Стоп: 13:30 LT (только если нижняя граница страйка не достигнута)
+        elif (local_time_val >= 13.5) and (strike_low_c is not None and temp_c is not None and temp_c < strike_low_c):
             pos_verdict = (
                 f"⏱️ <b>ТАЙМ-СТОП (13:30 LT)</b> — Сброс в рынок для спасения остаточной стоимости! До полудня цель не пробита."
             )
@@ -1104,10 +1105,21 @@ async def _sync_user_polymarket_positions_impl(user_id: int) -> int:
             if not detected_icao:
                 continue
 
-            m_temp = re.search(r"be\s+(\d+)", title, re.IGNORECASE)
-            if not m_temp:
+            m_f_range = re.search(r"between\s+(-?\d+)\s*[-–—]\s*(-?\d+)\s*°?F", title, re.IGNORECASE)
+            m_f_below = re.search(r"be\s+(-?\d+)\s*°?F\s+or\s+below", title, re.IGNORECASE)
+            m_f_higher = re.search(r"be\s+(-?\d+)\s*°?F\s+or\s+(?:higher|above)", title, re.IGNORECASE)
+            m_temp = re.search(r"be\s+(-?\d+)\s*°?([CF])?", title, re.IGNORECASE)
+            if m_f_range:
+                outcomes_str = f"{m_f_range.group(1)}-{m_f_range.group(2)}°F"
+            elif m_f_below:
+                outcomes_str = f"{m_f_below.group(1)}°F or below"
+            elif m_f_higher:
+                outcomes_str = f"{m_f_higher.group(1)}°F or higher"
+            elif m_temp:
+                unit = (m_temp.group(2) or "C").upper()
+                outcomes_str = f"{m_temp.group(1)}°{unit}"
+            else:
                 continue
-            outcomes_str = f"{m_temp.group(1)}°C"
 
             target_date = item.get("end_date") or item.get("endDate") or datetime.now().strftime("%Y-%m-%d")
             raw_avg_price = item.get("avg_price") if item.get("avg_price") is not None else (item.get("avgPrice") or 0.0)

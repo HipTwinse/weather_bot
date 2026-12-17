@@ -58,3 +58,49 @@ def test_paper_sizing_uses_paper_bankroll_not_real_micro_deposit():
     )
     assert paper_s["allowed"] is True
     assert paper_s["cost_usd"] >= 3.0
+
+
+def test_parse_strike_bounds_eu_and_us():
+    from polymarket_service import parse_strike_bounds_c
+
+    low, high, mid = parse_strike_bounds_c("22°C")
+    assert (low, high, mid) == (21.5, 22.5, 22.0)
+
+    low_f, high_f, mid_f = parse_strike_bounds_c("86-87°F")
+    assert 29.5 < low_f < 30.0
+    assert 30.0 < mid_f < 30.5
+    assert 30.7 < high_f < 31.0
+
+    low_hi, high_hi, _ = parse_strike_bounds_c("70°F or higher")
+    assert low_hi is not None and high_hi is None
+
+    low_lo, high_lo, _ = parse_strike_bounds_c("51°F or below")
+    assert low_lo is None and high_lo is not None
+
+
+def test_get_strike_for_temp_positive_and_negative():
+    import auto_scanner
+
+    assert auto_scanner.get_strike_for_temp(19.5) == 19
+    assert auto_scanner.get_strike_for_temp(19.6) == 20
+    assert auto_scanner.get_strike_for_temp(-1.8) == -2
+    assert auto_scanner.get_strike_for_temp(-1.3) == -1
+
+
+def test_observed_daily_max_floor_persists_across_memory_reset(tmp_path, monkeypatch):
+    from datetime import datetime
+    import auto_scanner
+
+    test_db = tmp_path / "test_obs_max.db"
+    monkeypatch.setattr(database, "DB_PATH", test_db)
+    database.init_db()
+    auto_scanner._OBSERVED_DAILY_MAX.clear()
+
+    dt = datetime(2026, 12, 18, 13, 0)
+    assert auto_scanner._update_and_get_observed_daily_max("LEMD", 24.0, dt) == 24.0
+    # Похолодало до 23.2 — максимум дня остается 24.0
+    assert auto_scanner._update_and_get_observed_daily_max("LEMD", 23.2, dt) == 24.0
+
+    # Симулируем рестарт контейнера (очистка оперативной памяти)
+    auto_scanner._OBSERVED_DAILY_MAX.clear()
+    assert auto_scanner._update_and_get_observed_daily_max("LEMD", 22.8, dt) == 24.0

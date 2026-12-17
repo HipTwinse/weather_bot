@@ -26,7 +26,7 @@
 
 import asyncio
 import ctypes
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 import gc
 import html
 import logging
@@ -653,8 +653,9 @@ def get_strike_for_temp(target_val: float) -> int:
     Поэтому:
     - если дробная часть < 0.6 (например, 19.0, 19.3, 19.4, 19.5) -> страйк 19°C
     - если дробная часть >= 0.6 (например, 19.6..19.9) -> страйк 20°C
+    Использует math.floor для корректной работы и с отрицательными температурами.
     """
-    base = int(target_val)
+    base = math.floor(target_val)
     fraction = target_val - base
     if fraction >= 0.6:
         return base + 1
@@ -763,6 +764,46 @@ _WEATHER_METRICS_CACHE: Dict[str, Dict[str, Any]] = {}
 # Таймеры дебаунса для защиты от выбивания стопов маркетмейкером: pos_id -> timestamp_начала_падения
 _POSITION_DROP_TRACKER: Dict[int, float] = {}
 _POSITION_HARD_DROP_TRACKER: Dict[int, float] = {}
+# Интрадей-память фактического максимума дня по каждой станции: icao -> {"date": YYYY-MM-DD, "max_temp_c": float}
+_OBSERVED_DAILY_MAX: Dict[str, Dict[str, Any]] = {}
+
+
+def _update_and_get_observed_daily_max(
+    icao: str,
+    temp_c: Optional[float],
+    local_dt: datetime,
+) -> Optional[float]:
+    """
+    Обновляет и возвращает фактический дневной максимум (T_max) по станции за текущий локальный день.
+    Хранится в памяти и синхронизируется с bot_state при обновлении рекорда дня,
+    чтобы переживать перезапуски контейнера на Render.
+    """
+    today_str = local_dt.strftime("%Y-%m-%d")
+    state_key = f"obs_max_{icao}_{today_str}"
+    entry = _OBSERVED_DAILY_MAX.get(icao)
+
+    if not entry or entry.get("date") != today_str:
+        restored_max: Optional[float] = None
+        try:
+            saved_val = get_bot_state(state_key)
+            if saved_val is not None:
+                restored_max = float(saved_val)
+        except Exception:
+            restored_max = None
+        entry = {"date": today_str, "max_temp_c": restored_max}
+        _OBSERVED_DAILY_MAX[icao] = entry
+
+    cur_max = entry.get("max_temp_c")
+    if temp_c is not None:
+        temp_f = float(temp_c)
+        if cur_max is None or temp_f > cur_max:
+            entry["max_temp_c"] = temp_f
+            cur_max = temp_f
+            try:
+                set_bot_state(state_key, f"{temp_f:.2f}")
+            except Exception:
+                pass
+    return cur_max
 
 
 def _cleanup_memory_after_cycle() -> None:
@@ -884,6 +925,7 @@ async def collect_city_metrics(
     metar = noaa_data.get("metar", {})
     temp_c = metar.get("temp_c")
     raw_metar = metar.get("raw", "")
+    observed_max_c = _update_and_get_observed_daily_max(icao, temp_c, local_dt)
 
     models_max: Dict[str, float] = {}
     for m_key, m_val in {**forecast_data.get("primary_models", {}), **forecast_data.get("secondary_models", {})}.items():
@@ -924,6 +966,7 @@ async def collect_city_metrics(
         "city_name": city_label,
         "local_dt": local_dt,
         "temp_c": temp_c,
+        "observed_max_c": observed_max_c,
         "raw_metar": raw_metar,
         "models_max": models_max,
         "rate_str": rate_str,
@@ -1569,13 +1612,17 @@ async def _check_and_execute_auto_sell_impl(
     icao = city_data["icao"]
     city_name = city_data["city_name"]
     temp_c = city_data["temp_c"]
+    observed_max_c = city_data.get("observed_max_c")
+    valid_temps = [float(v) for v in (temp_c, observed_max_c) if v is not None]
+    effective_high_c = max(valid_temps) if valid_temps else None
     rate_val = city_data["rate_val"]
     rem_hours = city_data["rem_hours_str"]
     raw_metar = city_data["raw_metar"]
     local_dt = city_data["local_dt"]
     local_time_val = local_dt.hour + local_dt.minute / 60.0
     heating_cutoff, _ = get_seasonal_heating_cutoff(local_dt.month, icao=icao)
-    target_temp = extract_temp_value(target_outcomes)
+    from polymarket_service import parse_strike_bounds_c
+    strike_low_c, strike_high_c, target_temp = parse_strike_bounds_c(target_outcomes)
 
     # 1. Активация трейлинга: при уверенном профите от цены входа (+20% и >= +7¢, либо прирост >= +12¢)
     if not trailing_active:
@@ -1632,25 +1679,47 @@ async def _check_and_execute_auto_sell_impl(
         trigger_reason = f"🛡️ БЕЗУБЫТОК ПОСЛЕ ТРЕЙЛИНГА (BREAKEVEN LOCK): Возврат к цене входа {entry_price:.0f}¢ (пик был {peak_price:.0f}¢), защита капитала"
 
     # Триггер Б-1: Ранний перегрев страйка (до 13:30 LT станция уже на цели, овершут неизбежен прогревом солнца)
-    elif target_temp is not None and temp_c is not None and temp_c >= target_temp and local_time_val <= 13.5 and rate_val >= 0.2:
+    # Не применяется к верхним хвостовым страйкам ('or higher'), у которых нет верхнего потолка (strike_high_c is None).
+    elif (
+        strike_high_c is not None
+        and target_temp is not None
+        and effective_high_c is not None
+        and effective_high_c >= target_temp
+        and local_time_val <= 13.5
+        and rate_val >= 0.2
+    ):
         trigger_reason = (
-            f"☀️ РАННИЙ ПЕРЕГРЕВ СТРАЙКА ({temp_c:.1f}°C при цели {target_temp:.0f}°C в {local_dt.strftime('%H:%M')} LT): "
+            f"☀️ РАННИЙ ПЕРЕГРЕВ СТРАЙКА ({effective_high_c:.1f}°C при цели {target_outcomes} в {local_dt.strftime('%H:%M')} LT): "
             f"Пик солнца впереди (+{rate_val:.1f}°C/ч), фиксация прибыли перед овершутом"
         )
 
-    # Триггер Б-2: Превышение температуры (цель пробита вверх, исход математически сгорел)
-    elif target_temp is not None and temp_c is not None and temp_c > target_temp:
-        trigger_reason = f"🛑 ЦЕЛЬ ПРОБИТА ВВЕРХ ({temp_c:.1f}°C > {target_temp:.0f}°C): Страйк {target_outcomes} сгорел, спасение остатка"
+    # Триггер Б-2: Превышение температуры (строго с учетом округления Polymarket: >= 22.5°C для 22°C или >= high_c для °F)
+    elif strike_high_c is not None and effective_high_c is not None and effective_high_c >= strike_high_c:
+        trigger_reason = (
+            f"🛑 ЦЕЛЬ ПРОБИТА ВВЕРХ ({effective_high_c:.1f}°C >= {strike_high_c:.1f}°C): "
+            f"Страйк {target_outcomes} сгорел, спасение остатка"
+        )
 
-    # Триггер В: Сезонный тайм-стоп (окно инсоляции закрыто, цель не пробита)
-    elif (local_time_val >= heating_cutoff or "Окно закрыто" in rem_hours) and (target_temp and temp_c and temp_c < target_temp):
+    # Триггер В: Сезонный тайм-стоп (окно инсоляции закрыто, а дневной максимум так и не дотянул до нижней границы страйка)
+    elif (
+        (local_time_val >= heating_cutoff or "Окно закрыто" in rem_hours)
+        and strike_low_c is not None
+        and effective_high_c is not None
+        and effective_high_c < strike_low_c
+    ):
         cutoff_m = int((heating_cutoff % 1) * 60)
         trigger_reason = f"⏱️ СЕЗОННЫЙ ТАЙМ-СТОП ({int(heating_cutoff)}:{cutoff_m:02d} LT): Окно инсоляции завершено"
 
-    # Триггер Г: Погодный парашют (обложные осадки / плотный Stratus при отставании от цели >= 1.5°C)
-    elif is_blocking_rain_and_clouds(raw_metar) and (target_temp is None or temp_c is None or (target_temp - temp_c) >= 1.5):
+    # Триггер Г: Погодный парашют (обложные осадки / плотный Stratus при отставании от цели >= 1.5°C в единой шкале °C)
+    elif is_blocking_rain_and_clouds(raw_metar) and (
+        target_temp is None or effective_high_c is None or (target_temp - effective_high_c) >= 1.5
+    ):
         trigger_reason = "🛑 ПОГОДНЫЙ ПАРАШЮТ: Обложные осадки блокируют дневной прогрев"
-    elif 12.5 <= local_time_val <= heating_cutoff and (rate_val < 0.4 and has_real_low_cloud(raw_metar) and (target_temp and temp_c and (target_temp - temp_c) >= 1.5)):
+    elif 12.5 <= local_time_val <= heating_cutoff and (
+        rate_val < 0.4
+        and has_real_low_cloud(raw_metar)
+        and (target_temp is not None and effective_high_c is not None and (target_temp - effective_high_c) >= 1.5)
+    ):
         trigger_reason = "🛑 ПОГОДНЫЙ ПАРАШЮТ: Затухание темпа под плотной облачностью"
 
     # Триггер Д-0: Жесткий аварийный стоп-лосс (обвал >= 45% от входа держится >= 45 сек)
@@ -1668,7 +1737,7 @@ async def _check_and_execute_auto_sell_impl(
     elif is_drop_condition and drop_duration >= 45.0:
         is_bad_weather, bad_weather_reason = check_weather_deterioration(
             raw_metar=raw_metar,
-            temp_c=temp_c,
+            temp_c=effective_high_c,
             target_temp=target_temp,
             rate_val=rate_val,
             local_time_val=local_time_val,
@@ -2070,12 +2139,15 @@ async def _check_and_execute_auto_buy_impl(
             target_strike = get_strike_for_temp(target_val)
             strike_str = f"{target_strike}°C"
 
-            # Проверка текущей температуры против страйка
-            if temp_c is not None and temp_c >= target_strike:
+            # Проверка текущей и максимальной дневной температуры против страйка
+            observed_max_c = cm.get("observed_max_c")
+            valid_entry_temps = [float(v) for v in (temp_c, observed_max_c) if v is not None]
+            effective_high_entry = max(valid_entry_temps) if valid_entry_temps else None
+            if effective_high_entry is not None and effective_high_entry >= target_strike:
                 if rate_val <= 0.2 or local_time_val >= (heating_cutoff - 1.0):
-                    reason_msg = f"Фактический пик дня уже сформирован ({temp_c:.1f}°C), дневной прогрев завершен"
+                    reason_msg = f"Фактический пик дня уже сформирован ({effective_high_entry:.1f}°C), дневной прогрев завершен"
                 else:
-                    reason_msg = f"Температура уже {temp_c:.1f}°C (цель {target_strike}°C взята)"
+                    reason_msg = f"Дневной максимум уже {effective_high_entry:.1f}°C (цель {target_strike}°C взята)"
                 await asyncio.to_thread(
                     record_daily_action,
                     uid, "SKIP", icao, strike_str, 0.0,
@@ -2120,7 +2192,10 @@ async def _check_and_execute_auto_buy_impl(
             for item in orderbook:
                 t_val = item.get("temp")
                 if t_val is not None:
-                    diff = abs(t_val - target_strike)
+                    # Для американских °F-диапазонов (шириной 2°F ≈ 1.1°C) сравниваем с точным непрерывным прогнозом target_val,
+                    # не теряя точность на предварительном округлении до целого °C.
+                    match_ref = target_val if item.get("is_fahrenheit") else target_strike
+                    diff = abs(t_val - match_ref)
                     if diff < best_temp_diff:
                         best_temp_diff = diff
                         matched_item = item

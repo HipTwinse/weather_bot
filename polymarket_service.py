@@ -316,6 +316,71 @@ def parse_us_temp_c(title: str) -> Optional[float]:
     return None
 
 
+def parse_strike_bounds_c(title: str):
+    """
+    Возвращает кортеж (low_c, high_c, mid_c) в градусах Цельсия для любого страйка Polymarket (°C или °F).
+    - low_c: нижняя граница выигрыша (None для 'or below')
+    - high_c: верхняя граница, при достижении/превышении которой страйк пробит вверх и сгорел (None для 'or higher')
+    - mid_c: центральная точка страйка в °C
+    Учитывает округление до целого на метеостанциях:
+    - '22°C' -> (21.5, 22.5, 22.0)
+    - '86-87°F' -> (29.72, 30.83, 30.28)
+    - '70°F or higher' -> (20.83, None, 21.11)
+    - '51°F or below' -> (None, 10.83, 10.56)
+    """
+    text = str(title or "").strip()
+    if not text:
+        return None, None, None
+
+    # 1. Американские рынки (°F)
+    m_f_range = re.search(r"(-?\d+)\s*[-–—]\s*(-?\d+)\s*°?F", text, re.IGNORECASE)
+    if m_f_range:
+        low_f, high_f = float(m_f_range.group(1)), float(m_f_range.group(2))
+        low_c = round((low_f - 0.5 - 32.0) * 5.0 / 9.0, 2)
+        high_c = round((high_f + 0.5 - 32.0) * 5.0 / 9.0, 2)
+        mid_c = round(((low_f + high_f) / 2.0 - 32.0) * 5.0 / 9.0, 2)
+        return low_c, high_c, mid_c
+
+    m_f_below = re.search(r"(-?\d+)\s*°?F\s+or\s+below", text, re.IGNORECASE)
+    if m_f_below:
+        val_f = float(m_f_below.group(1))
+        high_c = round((val_f + 0.5 - 32.0) * 5.0 / 9.0, 2)
+        mid_c = round((val_f - 32.0) * 5.0 / 9.0, 2)
+        return None, high_c, mid_c
+
+    m_f_higher = re.search(r"(-?\d+)\s*°?F\s+or\s+(?:higher|above)", text, re.IGNORECASE)
+    if m_f_higher:
+        val_f = float(m_f_higher.group(1))
+        low_c = round((val_f - 0.5 - 32.0) * 5.0 / 9.0, 2)
+        mid_c = round((val_f - 32.0) * 5.0 / 9.0, 2)
+        return low_c, None, mid_c
+
+    m_f_single = re.search(r"(-?\d+(?:\.\d+)?)\s*°?F\b", text, re.IGNORECASE)
+    if m_f_single:
+        val_f = float(m_f_single.group(1))
+        low_c = round((val_f - 0.5 - 32.0) * 5.0 / 9.0, 2)
+        high_c = round((val_f + 0.5 - 32.0) * 5.0 / 9.0, 2)
+        mid_c = round((val_f - 32.0) * 5.0 / 9.0, 2)
+        return low_c, high_c, mid_c
+
+    # 2. Метрические рынки (°C)
+    m_c_below = re.search(r"(-?\d+(?:\.\d+)?)\s*°?C?\s+or\s+below", text, re.IGNORECASE)
+    if m_c_below:
+        val_c = float(m_c_below.group(1))
+        return None, round(val_c + 0.5, 2), val_c
+
+    m_c_higher = re.search(r"(-?\d+(?:\.\d+)?)\s*°?C?\s+or\s+(?:higher|above)", text, re.IGNORECASE)
+    if m_c_higher:
+        val_c = float(m_c_higher.group(1))
+        return round(val_c - 0.5, 2), None, val_c
+
+    val_c = extract_temp_value(text)
+    if val_c is not None:
+        return round(val_c - 0.5, 2), round(val_c + 0.5, 2), val_c
+
+    return None, None, None
+
+
 def parse_markets_orderbook(markets: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     """
     Разбирает массив рынков/исходов из события Polymarket в структурированный стакан.
