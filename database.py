@@ -26,8 +26,14 @@ def get_trade_sync_lock() -> asyncio.Lock:
 
 def init_db() -> None:
     """Инициализирует таблицу открытых позиций при первом запуске с поддержкой миграций."""
-    with sqlite3.connect(DB_PATH) as conn:
+    with sqlite3.connect(DB_PATH, timeout=15.0) as conn:
         cursor = conn.cursor()
+        try:
+            cursor.execute("PRAGMA journal_mode=WAL;")
+            cursor.execute("PRAGMA synchronous=NORMAL;")
+            cursor.execute("PRAGMA busy_timeout=15000;")
+        except Exception:
+            pass
         cursor.execute("""
             CREATE TABLE IF NOT EXISTS user_positions (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -209,7 +215,7 @@ def add_position(
     confidence_score: float = 0.0,
 ) -> int:
     """Добавляет новую сделку на радарный контроль (реальную или бумажную)."""
-    with sqlite3.connect(DB_PATH) as conn:
+    with sqlite3.connect(DB_PATH, timeout=15.0) as conn:
         cursor = conn.cursor()
         cursor.execute("""
             INSERT INTO user_positions (
@@ -235,7 +241,7 @@ def add_position(
 
 def get_user_positions(user_id: int) -> List[Dict[str, Any]]:
     """Возвращает список открытых позиций конкретного пользователя."""
-    with sqlite3.connect(DB_PATH) as conn:
+    with sqlite3.connect(DB_PATH, timeout=15.0) as conn:
         conn.row_factory = sqlite3.Row
         cursor = conn.cursor()
         cursor.execute("""
@@ -261,7 +267,7 @@ def get_user_positions_split(user_id: int) -> Tuple[List[Dict[str, Any]], List[D
 
 def get_position_by_id(pos_id: int) -> Optional[Dict[str, Any]]:
     """Возвращает сделку по ее идентификатору."""
-    with sqlite3.connect(DB_PATH) as conn:
+    with sqlite3.connect(DB_PATH, timeout=15.0) as conn:
         conn.row_factory = sqlite3.Row
         cursor = conn.cursor()
         cursor.execute("""
@@ -284,7 +290,7 @@ def is_position_closed_today(
 ) -> bool:
     """Проверяет, была ли данная сделка (или любая сделка по городу на эту дату) уже закрыта сегодня."""
     real_clause = " AND COALESCE(is_paper, 0) = 0" if only_real else ""
-    with sqlite3.connect(DB_PATH) as conn:
+    with sqlite3.connect(DB_PATH, timeout=15.0) as conn:
         cursor = conn.cursor()
         if outcomes:
             cursor.execute(f"""
@@ -303,7 +309,7 @@ def is_position_closed_today(
 
 def get_all_active_positions() -> List[Dict[str, Any]]:
     """Возвращает все активные позиции (status = 'OPEN') для фонового сканирования радаром."""
-    with sqlite3.connect(DB_PATH) as conn:
+    with sqlite3.connect(DB_PATH, timeout=15.0) as conn:
         conn.row_factory = sqlite3.Row
         cursor = conn.cursor()
         cursor.execute("""
@@ -340,7 +346,7 @@ def save_user_wallet(
     signature_type: int = 3,
 ) -> None:
     """Сохраняет приватный ключ, адрес подписанта и адрес торгового прокси Polymarket."""
-    with sqlite3.connect(DB_PATH) as conn:
+    with sqlite3.connect(DB_PATH, timeout=15.0) as conn:
         cursor = conn.cursor()
         _ensure_wallet_columns(cursor)
         cursor.execute("""
@@ -362,7 +368,7 @@ def get_user_wallet(user_id: int) -> Optional[Dict[str, Any]]:
     admin_id = getattr(config, "ADMIN_CHAT_ID", None)
     is_admin = bool(admin_id and int(user_id) == int(admin_id))
 
-    with sqlite3.connect(DB_PATH) as conn:
+    with sqlite3.connect(DB_PATH, timeout=15.0) as conn:
         conn.row_factory = sqlite3.Row
         cursor = conn.cursor()
         _ensure_wallet_columns(cursor)
@@ -449,7 +455,7 @@ def get_user_wallet(user_id: int) -> Optional[Dict[str, Any]]:
 
 def delete_user_wallet(user_id: int) -> bool:
     """Удаляет ключ кошелька пользователя."""
-    with sqlite3.connect(DB_PATH) as conn:
+    with sqlite3.connect(DB_PATH, timeout=15.0) as conn:
         cursor = conn.cursor()
         cursor.execute("DELETE FROM user_wallets WHERE user_id = ?", (user_id,))
         conn.commit()
@@ -458,7 +464,7 @@ def delete_user_wallet(user_id: int) -> bool:
 
 def update_position_trailing(position_id: int, peak_price: float, trailing_active: int = 1) -> None:
     """Обновляет зафиксированный пик цены и статус трейлинг-замка."""
-    with sqlite3.connect(DB_PATH) as conn:
+    with sqlite3.connect(DB_PATH, timeout=15.0) as conn:
         cursor = conn.cursor()
         cursor.execute("""
             UPDATE user_positions
@@ -470,7 +476,7 @@ def update_position_trailing(position_id: int, peak_price: float, trailing_activ
 
 def close_position_with_exit(position_id: int, exit_price: float = 0.0, exit_reason: str = "") -> None:
     """Закрывает сделку в базе данных при исполнении автопродажи с фиксацией PnL."""
-    with sqlite3.connect(DB_PATH) as conn:
+    with sqlite3.connect(DB_PATH, timeout=15.0) as conn:
         cursor = conn.cursor()
         cursor.execute("SELECT entry_price, shares, is_paper, user_id FROM user_positions WHERE id = ?", (position_id,))
         row = cursor.fetchone()
@@ -554,7 +560,7 @@ def close_position_with_exit(position_id: int, exit_price: float = 0.0, exit_rea
 
 def get_trading_mode(user_id: int) -> str:
     """Возвращает текущий режим торговли: 'REAL' (боевой) или 'PAPER' (тестовый на бумаге)."""
-    with sqlite3.connect(DB_PATH) as conn:
+    with sqlite3.connect(DB_PATH, timeout=15.0) as conn:
         cursor = conn.cursor()
         try:
             cursor.execute("SELECT trading_mode FROM user_wallets WHERE user_id = ?", (user_id,))
@@ -570,7 +576,7 @@ def get_trading_mode(user_id: int) -> str:
 def set_trading_mode(user_id: int, mode: str) -> None:
     """Переключает режим торговли пользователя ('REAL' или 'PAPER')."""
     clean_mode = "REAL" if mode.strip().upper() == "REAL" else "PAPER"
-    with sqlite3.connect(DB_PATH) as conn:
+    with sqlite3.connect(DB_PATH, timeout=15.0) as conn:
         cursor = conn.cursor()
         try:
             cursor.execute("""
@@ -586,7 +592,7 @@ def set_trading_mode(user_id: int, mode: str) -> None:
 
 def get_trading_stats(user_id: int) -> Dict[str, Any]:
     """Возвращает подробную статистику сделок (реальных и бумажных)."""
-    with sqlite3.connect(DB_PATH) as conn:
+    with sqlite3.connect(DB_PATH, timeout=15.0) as conn:
         conn.row_factory = sqlite3.Row
         cursor = conn.cursor()
         
@@ -660,7 +666,7 @@ def get_paper_balance(user_id: int) -> Dict[str, float]:
     - free_balance: доступные свободные средства для новых покупок.
     - roi_percent: общая доходность от стартового депозита в %.
     """
-    with sqlite3.connect(DB_PATH) as conn:
+    with sqlite3.connect(DB_PATH, timeout=15.0) as conn:
         conn.row_factory = sqlite3.Row
         c = conn.cursor()
         c.execute("""
@@ -858,7 +864,7 @@ def calculate_risk_managed_order_size(
 
 def delete_position(position_id: int, user_id: int) -> bool:
     """Закрывает сделку (переводит в статус CLOSED) в базе данных."""
-    with sqlite3.connect(DB_PATH) as conn:
+    with sqlite3.connect(DB_PATH, timeout=15.0) as conn:
         cursor = conn.cursor()
         cursor.execute("""
             UPDATE user_positions
@@ -872,7 +878,7 @@ def delete_position(position_id: int, user_id: int) -> bool:
 
 def set_bot_state(key: str, value: str) -> None:
     """Сохраняет строковое значение состояния бота в SQLite."""
-    with sqlite3.connect(DB_PATH) as conn:
+    with sqlite3.connect(DB_PATH, timeout=15.0) as conn:
         cursor = conn.cursor()
         cursor.execute("""
             CREATE TABLE IF NOT EXISTS bot_state (
@@ -891,7 +897,7 @@ def set_bot_state(key: str, value: str) -> None:
 
 def get_bot_state(key: str) -> Optional[str]:
     """Считывает значение состояния бота из SQLite."""
-    with sqlite3.connect(DB_PATH) as conn:
+    with sqlite3.connect(DB_PATH, timeout=15.0) as conn:
         cursor = conn.cursor()
         cursor.execute("""
             CREATE TABLE IF NOT EXISTS bot_state (
@@ -907,7 +913,7 @@ def get_bot_state(key: str) -> Optional[str]:
 
 def register_subscriber(user_id: int, username: str = "") -> None:
     """Регистрирует пользователя для получения регулярных 30-минутных дайджестов."""
-    with sqlite3.connect(DB_PATH) as conn:
+    with sqlite3.connect(DB_PATH, timeout=15.0) as conn:
         cursor = conn.cursor()
         cursor.execute("""
             INSERT INTO bot_subscribers (user_id, username, is_active)
@@ -919,7 +925,7 @@ def register_subscriber(user_id: int, username: str = "") -> None:
 
 def get_all_subscribers() -> List[int]:
     """Возвращает список user_id всех активных подписчиков на дайджест."""
-    with sqlite3.connect(DB_PATH) as conn:
+    with sqlite3.connect(DB_PATH, timeout=15.0) as conn:
         cursor = conn.cursor()
         cursor.execute("SELECT user_id FROM bot_subscribers WHERE is_active = 1 AND user_id > 100000")
         return [row[0] for row in cursor.fetchall()]
@@ -927,7 +933,7 @@ def get_all_subscribers() -> List[int]:
 
 def save_user_public_wallet(user_id: int, wallet_address: str, proxy_address: str = "") -> None:
     """Сохраняет публичный адрес кошелька пользователя для мониторинга баланса и сделок."""
-    with sqlite3.connect(DB_PATH) as conn:
+    with sqlite3.connect(DB_PATH, timeout=15.0) as conn:
         cursor = conn.cursor()
         _ensure_wallet_columns(cursor)
         cursor.execute("""
@@ -943,7 +949,7 @@ def save_user_public_wallet(user_id: int, wallet_address: str, proxy_address: st
 
 def update_position_alert(pos_id: int, alert_type: str) -> None:
     """Обновляет статус последнего отправленного алерта по позиции."""
-    with sqlite3.connect(DB_PATH) as conn:
+    with sqlite3.connect(DB_PATH, timeout=15.0) as conn:
         cursor = conn.cursor()
         cursor.execute("UPDATE user_positions SET last_alert = ? WHERE id = ?", (alert_type, pos_id))
         conn.commit()
@@ -959,7 +965,7 @@ def save_daily_snapshot_db(user_id: int, icao: str, target_date: str, snapshot: 
     icao_clean = icao.upper().strip()
     uid = int(user_id or 0)
 
-    with sqlite3.connect(DB_PATH) as conn:
+    with sqlite3.connect(DB_PATH, timeout=15.0) as conn:
         cursor = conn.cursor()
         cursor.execute("""
             SELECT baseline_json, latest_json FROM daily_snapshots
@@ -988,7 +994,7 @@ def get_daily_snapshot_db(user_id: int, icao: str, target_date: str) -> Optional
     icao_clean = icao.upper().strip()
     uid = int(user_id or 0)
 
-    with sqlite3.connect(DB_PATH) as conn:
+    with sqlite3.connect(DB_PATH, timeout=15.0) as conn:
         cursor = conn.cursor()
         # 1. Персональный поиск
         cursor.execute("""
@@ -1023,7 +1029,7 @@ def cleanup_old_daily_snapshots_db(current_date: str) -> None:
     """Сбрасывает историю за предыдущие дни (сброс в конце дня / на новый день)."""
     if not current_date:
         return
-    with sqlite3.connect(DB_PATH) as conn:
+    with sqlite3.connect(DB_PATH, timeout=15.0) as conn:
         cursor = conn.cursor()
         cursor.execute("DELETE FROM daily_snapshots WHERE target_date != ?", (current_date,))
         conn.commit()
@@ -1031,7 +1037,7 @@ def cleanup_old_daily_snapshots_db(current_date: str) -> None:
 
 def clear_all_daily_snapshots_db() -> None:
     """Очищает все дневные срезы (для тестов)."""
-    with sqlite3.connect(DB_PATH) as conn:
+    with sqlite3.connect(DB_PATH, timeout=15.0) as conn:
         cursor = conn.cursor()
         cursor.execute("DELETE FROM daily_snapshots")
         conn.commit()
@@ -1051,7 +1057,7 @@ def record_daily_action(
 ) -> None:
     """Записывает действие или событие робота в журнал дня для последующей выгрузки отчета."""
     import json
-    with sqlite3.connect(DB_PATH) as conn:
+    with sqlite3.connect(DB_PATH, timeout=15.0) as conn:
         cursor = conn.cursor()
         cursor.execute("""
             CREATE TABLE IF NOT EXISTS daily_actions_log (
@@ -1076,7 +1082,7 @@ def record_daily_action(
 def get_daily_actions(date_str: str = "", user_id: Optional[int] = None) -> List[Dict[str, Any]]:
     """Возвращает все записанные действия за конкретную дату (YYYY-MM-DD по Хабаровску UTC+10)."""
     import json
-    with sqlite3.connect(DB_PATH) as conn:
+    with sqlite3.connect(DB_PATH, timeout=15.0) as conn:
         conn.row_factory = sqlite3.Row
         cursor = conn.cursor()
         cursor.execute("""
@@ -1124,7 +1130,7 @@ def record_city_dynamics(
     raw_metar: str = "",
 ) -> None:
     """Записывает срез динамики города в базу данных."""
-    with sqlite3.connect(DB_PATH) as conn:
+    with sqlite3.connect(DB_PATH, timeout=15.0) as conn:
         cursor = conn.cursor()
         cursor.execute("""
             INSERT INTO city_daily_dynamics (
@@ -1136,7 +1142,7 @@ def record_city_dynamics(
 
 def get_city_daily_summary(target_date: Any, icao: str) -> Dict[str, Any]:
     """Возвращает суточную динамику города: минимум, максимум, темп и историю точек."""
-    with sqlite3.connect(DB_PATH) as conn:
+    with sqlite3.connect(DB_PATH, timeout=15.0) as conn:
         conn.row_factory = sqlite3.Row
         cursor = conn.cursor()
         if isinstance(target_date, (list, tuple, set)):
@@ -1188,7 +1194,7 @@ def get_closed_positions_by_session(user_id: int, icaos: List[str], dates: Any) 
     placeholders_icao = ",".join("?" for _ in icaos)
     placeholders_date = ",".join("?" for _ in dates_list)
     params = [user_id, user_id] + [c.upper().strip() for c in icaos] + dates_list + dates_list
-    with sqlite3.connect(DB_PATH) as conn:
+    with sqlite3.connect(DB_PATH, timeout=15.0) as conn:
         conn.row_factory = sqlite3.Row
         cur = conn.cursor()
         cur.execute(f"""
@@ -1248,7 +1254,7 @@ def generate_daily_audit_report(date_str: str = "", user_id: int = 0) -> Tuple[s
     errors = [a for a in actions if a["action_type"] == "ERROR"]
 
     # Извлекаем все закрытые сделки дня напрямую из базы данных (Европа, США, Азия)
-    with sqlite3.connect(DB_PATH) as conn:
+    with sqlite3.connect(DB_PATH, timeout=15.0) as conn:
         conn.row_factory = sqlite3.Row
         cur = conn.cursor()
         cur.execute("""
@@ -1348,7 +1354,7 @@ def generate_daily_audit_report(date_str: str = "", user_id: int = 0) -> Tuple[s
         "=" * 80,
     ])
 
-    with sqlite3.connect(DB_PATH) as conn:
+    with sqlite3.connect(DB_PATH, timeout=15.0) as conn:
         conn.row_factory = sqlite3.Row
         cur = conn.cursor()
         cur.execute("SELECT DISTINCT icao FROM city_daily_dynamics WHERE target_date = ? ORDER BY icao", (date_str,))

@@ -31,29 +31,42 @@ POLYGON_CHAIN_ID = 137
 DEFAULT_CLOB_PROXY = ""
 _PROXY_SETUP_DONE = False
 _PROXY_DISABLED_BY_FALLBACK = False
+_PROXY_DISABLED_UNTIL = 0.0
 _CLOB_CONN_CACHE: Dict[str, Any] = {"ts": 0.0, "data": None}
 _CLOB_CREDS_CACHE: Dict[str, Any] = {}
 
 
 def _reset_clob_to_direct(reason: str) -> None:
-    """Отключает неисправный прокси и переводит CLOB-клиент на прямое соединение."""
-    global _PROXY_DISABLED_BY_FALLBACK, _PROXY_SETUP_DONE
+    """Временно отключает неисправный прокси (на 5 мин) и переводит CLOB-клиент на прямое соединение с автовосстановлением."""
+    global _PROXY_DISABLED_BY_FALLBACK, _PROXY_DISABLED_UNTIL, _PROXY_SETUP_DONE
     try:
         import httpx
         from py_clob_client_v2.http_helpers import helpers as _clob_helpers
         _clob_helpers._http_client = httpx.Client(timeout=30.0, follow_redirects=True)
     except Exception as e_reset:
         logger.debug(f"Не удалось сбросить HTTP-клиент CLOB на прямое соединение: {e_reset}")
+    try:
+        from wg_tunnel import stop_wg_tunnel
+        stop_wg_tunnel()
+    except Exception:
+        pass
     _PROXY_DISABLED_BY_FALLBACK = True
-    _PROXY_SETUP_DONE = True
+    _PROXY_DISABLED_UNTIL = time.time() + 300.0
+    _PROXY_SETUP_DONE = False
     _CLOB_CREDS_CACHE.clear()
-    logger.warning(f"⚠️ Прокси CLOB отключен ({reason}) — переключено на прямое соединение.")
+    logger.warning(f"⚠️ Прокси CLOB временно отключен на 5 мин ({reason}) — переключено на прямое соединение.")
 
 
 def ensure_clob_proxy():
-    """Гарантирует подключение прокси, если он явно задан в переменных окружения."""
-    global _PROXY_SETUP_DONE
-    if _PROXY_SETUP_DONE or _PROXY_DISABLED_BY_FALLBACK:
+    """Гарантирует подключение прокси, если он явно задан в переменных окружения (с автовосстановлением после паузы)."""
+    global _PROXY_SETUP_DONE, _PROXY_DISABLED_BY_FALLBACK
+    if _PROXY_DISABLED_BY_FALLBACK:
+        if time.time() < _PROXY_DISABLED_UNTIL:
+            return
+        _PROXY_DISABLED_BY_FALLBACK = False
+        _PROXY_SETUP_DONE = False
+        logger.info("🔄 Повторная попытка восстановления прокси/WireGuard-туннеля после паузы...")
+    if _PROXY_SETUP_DONE:
         return
     wg_proxy = ""
     try:
@@ -93,8 +106,7 @@ def ensure_clob_proxy():
             logger.error(f"Не удалось настроить прокси для Polymarket CLOB: {e_prox}")
 
 
-# Инициализируем при загрузке модуля
-ensure_clob_proxy()
+# Прокси/WireGuard инициализируется лениво (после открытия порта health-check), чтобы не тормозить старт на Render.
 
 
 def check_clob_connectivity(force: bool = False) -> Dict[str, Any]:

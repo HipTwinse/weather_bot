@@ -777,6 +777,24 @@ def _cleanup_memory_after_cycle() -> None:
         for k in stale_keys:
             cache_dict.pop(k, None)
 
+    # Очистка устаревших трекеров падения и утренних баз для экономии RAM на 512 МБ Render
+    for tracker in (_POSITION_DROP_TRACKER, _POSITION_HARD_DROP_TRACKER):
+        stale_ids = [pid for pid, ts_val in list(tracker.items()) if now_ts - float(ts_val) > 3600.0]
+        for pid in stale_ids:
+            tracker.pop(pid, None)
+    try:
+        today_str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        yesterday_str = (datetime.now(timezone.utc) - timedelta(days=1)).strftime("%Y-%m-%d")
+        for mb_key in [k for k in list(_MORNING_BASELINES.keys()) if not (k.endswith(today_str) or k.endswith(yesterday_str))]:
+            _MORNING_BASELINES.pop(mb_key, None)
+    except Exception:
+        pass
+    try:
+        if len(_SNIPER_LAST_OBS) > 32:
+            _SNIPER_LAST_OBS.clear()
+    except Exception:
+        pass
+
     try:
         from polymarket_service import prune_expired_caches
         prune_expired_caches(force_events=True)
@@ -2182,6 +2200,12 @@ async def _check_and_execute_auto_buy_impl(
         proxy_addr = wallet.get("proxy_address") if wallet else ""
         sig_type = int(wallet.get("signature_type") or 3) if wallet else 3
 
+        # Бумажный банк ВСЕГДА считается независимо от реального микро-депозита
+        p_bal = await asyncio.to_thread(get_paper_balance, uid)
+        paper_equity = float(p_bal["total_equity"])
+        paper_open_allocated = float(p_bal["open_allocated_usd"])
+        paper_free_cash = float(p_bal["free_balance"])
+
         # Расчет базового баланса и лимитов риска в зависимости от режима торговли
         if mode == "REAL":
             pk_val = wallet.get("private_key", "") if wallet else ""
@@ -2198,10 +2222,9 @@ async def _check_and_execute_auto_buy_impl(
             open_allocated = open_real_allocated
             free_cash = real_cash
         else:
-            p_bal = await asyncio.to_thread(get_paper_balance, uid)
-            effective_balance = p_bal["total_equity"]
-            open_allocated = p_bal["open_allocated_usd"]
-            free_cash = p_bal["free_balance"]
+            effective_balance = paper_equity
+            open_allocated = paper_open_allocated
+            free_cash = paper_free_cash
 
         opened_real_keys = {
             (p.get("icao"), p.get("target_date"))
@@ -2222,14 +2245,98 @@ async def _check_and_execute_auto_buy_impl(
             )
             return not closed_paper
 
-        for idx, cand in enumerate(candidates):
-            # При разгоне микро-депозита (< $5.00) капитал концентрируется строго в топ-1 сделке
-            if effective_balance < 5.0 and idx > 0:
-                await asyncio.to_thread(
-                    record_daily_action,
-                    uid, "SKIP", cand["icao"], cand["outcomes"], cand["price_cents"],
-                    {"reason": "Микро-депозит (<$5.00): капитал сконцентрирован в топ-1 сделке", "conf_score": cand["conf_score"]}
+        async def _open_paper_trade(
+            cand_item: Dict[str, Any],
+            reason_note: str,
+            is_ai_approved_flag: bool = True,
+            ai_reason_str: str = "",
+            send_notify: bool = True,
+            show_ai_line: bool = False,
+        ) -> Optional[Dict[str, Any]]:
+            nonlocal paper_open_allocated, paper_free_cash
+            if not await _can_open_paper(cand_item["icao"], cand_item["target_date"]):
+                return None
+            p_sizing = calculate_risk_managed_order_size(
+                balance=paper_equity,
+                conf_score=cand_item["conf_score"],
+                price_cents=cand_item["price_cents"],
+                max_portfolio_exposure_pct=0.50,
+                open_positions_allocated_usd=paper_open_allocated,
+            )
+            if not p_sizing["allowed"] or paper_free_cash < p_sizing["cost_usd"]:
+                return None
+            p_cost = p_sizing["cost_usd"]
+            p_shares = p_sizing["shares"]
+            p_risk_pct = p_sizing["risk_pct"]
+            await asyncio.to_thread(
+                add_position,
+                uid,
+                cand_item["icao"],
+                cand_item["outcomes"],
+                cand_item["target_date"],
+                cand_item["price_cents"],
+                p_shares,
+                cand_item["token_id"],
+                1,  # is_paper = 1
+                cand_item["conf_score"],
+            )
+            opened_paper_keys.add((cand_item["icao"], cand_item["target_date"]))
+            paper_open_allocated += p_cost
+            paper_free_cash = max(0.0, paper_equity - paper_open_allocated)
+            await asyncio.to_thread(
+                record_daily_action,
+                uid, "BUY_PAPER", cand_item["icao"], cand_item["outcomes"], cand_item["price_cents"],
+                {
+                    "amount_usd": p_cost,
+                    "shares": p_shares,
+                    "risk_pct": p_risk_pct,
+                    "conf_score": cand_item["conf_score"],
+                    "conf_label": cand_item["conf_label"],
+                    "paper_reason": reason_note,
+                    "reasons": cand_item["conf_reasons"],
+                    "ai_verdict": ai_reason_str,
+                }
+            )
+            if send_notify:
+                reasons_str_p = "\n".join(f"• {r}" for r in cand_item["conf_reasons"])
+                ai_paper_line_p = (
+                    f"• <b>AI-валидация:</b> {'🟢 ОДОБРЕНО' if is_ai_approved_flag else '🛑 ВЕТО'} (<i>{ai_reason_str}</i>)\n"
+                    if show_ai_line else ""
                 )
+                paper_msg_p = (
+                    f"📝 <b>Босс, взял новую бумажную цель, всё сделано как положено!</b>\n\n"
+                    f"• <b>Локация:</b> {cand_item['city_name']}\n"
+                    f"• <b>Исход:</b> <code>{cand_item['outcomes']}</code>\n"
+                    f"• <b>Виртуальная цена входа:</b> <b>{cand_item['price_cents']:.0f}¢</b>\n"
+                    f"• <b>Виртуальный баланс:</b> <b>${paper_equity:.2f} USDC</b> (свободно: <b>${paper_free_cash:.2f} USDC</b>)\n"
+                    f"• <b>Сайз позиции:</b> <b>${p_cost:.2f} USDC</b> (доля: <b>{p_risk_pct}%</b> от депозита | ~{p_shares:.2f} шт.)\n"
+                    f"• <b>Рейтинг надежности:</b> {cand_item['conf_label']} (<b>{cand_item['conf_score']:.0f}/100</b>)\n"
+                    f"{ai_paper_line_p}"
+                    f"• <b>Причина виртуального входа:</b> <i>{reason_note}</i>\n"
+                    f"<b>Факторы выбора:</b>\n{reasons_str_p}\n\n"
+                    f"📊 <i>Бот ведет позицию. Маркетмейкерам приготовиться.</i>"
+                )
+                try:
+                    await bot.send_message(uid, paper_msg_p, parse_mode="HTML")
+                except Exception as err_p:
+                    logger.debug(f"Не удалось отправить уведомление о бумажной сделке: {err_p}")
+            return p_sizing
+
+        for idx, cand in enumerate(candidates):
+            # При разгоне реального микро-депозита (< $5.00) реальный капитал идет в топ-1,
+            # но бумажный тест НЕ блокируется — тестируем остальные сильные города на бумажном банке!
+            if mode == "REAL" and effective_balance < 5.0 and idx > 0:
+                opened_p = await _open_paper_trade(
+                    cand,
+                    "Режим реального микро-депозита (<$5.00): независимый бумажный тест",
+                    send_notify=True,
+                )
+                if not opened_p:
+                    await asyncio.to_thread(
+                        record_daily_action,
+                        uid, "SKIP", cand["icao"], cand["outcomes"], cand["price_cents"],
+                        {"reason": "Микро-депозит (<$5.00): капитал сконцентрирован в топ-1 сделке", "conf_score": cand["conf_score"]}
+                    )
                 continue
 
             # Проверяем мани-менеджмент и допустимый размер позиции
@@ -2242,6 +2349,15 @@ async def _check_and_execute_auto_buy_impl(
             )
 
             if not sizing["allowed"]:
+                # Если в режиме REAL реальный кошелек занят/мал, не душим бумажный тест
+                if mode == "REAL":
+                    opened_p = await _open_paper_trade(
+                        cand,
+                        f"Лимит реального кошелька ({sizing['reason']}): независимый бумажный тест",
+                        send_notify=True,
+                    )
+                    if opened_p:
+                        continue
                 await asyncio.to_thread(
                     record_daily_action,
                     uid, "SKIP", cand["icao"], cand["outcomes"], cand["price_cents"],
@@ -2291,43 +2407,25 @@ async def _check_and_execute_auto_buy_impl(
                     uid, "SKIP", cand["icao"], cand["outcomes"], cand["price_cents"],
                     {"reason": f"AI-вето нейросети: {ai_reason}", "conf_score": cand["conf_score"]}
                 )
-                if await _can_open_paper(cand["icao"], cand["target_date"]):
-                    await asyncio.to_thread(
-                        add_position,
-                        uid,
-                        cand["icao"],
-                        cand["outcomes"],
-                        cand["target_date"],
-                        cand["price_cents"],
-                        shares,
-                        cand["token_id"],
-                        1,  # is_paper = 1
-                        cand["conf_score"],
-                    )
-                    opened_paper_keys.add((cand["icao"], cand["target_date"]))
-                    open_allocated += trade_cost
-                    await asyncio.to_thread(
-                        record_daily_action,
-                        uid, "BUY_PAPER", cand["icao"], cand["outcomes"], cand["price_cents"],
-                        {
-                            "amount_usd": trade_cost,
-                            "shares": shares,
-                            "risk_pct": risk_pct,
-                            "conf_score": cand["conf_score"],
-                            "conf_label": cand["conf_label"],
-                            "paper_reason": f"🛡️ ВЕТО НЕЙРОСЕТИ (Защита депозита): {ai_reason}",
-                            "reasons": cand["conf_reasons"],
-                        }
-                    )
+                veto_paper = await _open_paper_trade(
+                    cand,
+                    f"🛡️ ВЕТО НЕЙРОСЕТИ (Защита депозита): {ai_reason}",
+                    is_ai_approved_flag=False,
+                    ai_reason_str=ai_reason,
+                    send_notify=False,
+                )
+                v_cost = veto_paper["cost_usd"] if veto_paper else trade_cost
+                v_shares = veto_paper["shares"] if veto_paper else shares
+                v_risk = veto_paper["risk_pct"] if veto_paper else risk_pct
                 veto_msg = (
                     f"🛡️ <b>НЕЙРОСЕТЬ ОТКЛОНИЛА СДЕЛКУ (ЗАЩИТА ДЕПОЗИТА)</b>\n\n"
                     f"• <b>Локация:</b> {cand['city_name']}\n"
                     f"• <b>Исход:</b> <code>{cand['outcomes']}</code> (цена: <b>{cand['price_cents']:.0f}¢</b>)\n"
                     f"• <b>Баланс кошелька:</b> <b>${effective_balance:.2f} USDC</b> (свободно: <b>${free_cash:.2f} USDC</b>)\n"
-                    f"• <b>Сайз теста:</b> <b>${trade_cost:.2f} USDC</b> (доля: <b>{risk_pct}%</b> от депозита | ~{shares:.2f} шт.)\n"
+                    f"• <b>Сайз бумажного теста:</b> <b>${v_cost:.2f} USDC</b> (доля: <b>{v_risk}%</b> от бумажного банка | ~{v_shares:.2f} шт.)\n"
                     f"• <b>Рейтинг формулы:</b> {cand['conf_score']:.0f}/100 (математический фильтр был пройден)\n"
                     f"• <b>Вердикт AI-синоптика:</b> 🛑 <i>{ai_reason}</i>\n\n"
-                    f"💡 <i>Реальная покупка отменена для защиты баланса! Исход переведен в бумажный тест (${trade_cost:.2f} USDC) для проверки точности нейросети.</i>"
+                    f"💡 <i>Реальная покупка отменена для защиты баланса! Исход переведен в бумажный тест (${v_cost:.2f} USDC) для проверки точности нейросети.</i>"
                 )
                 try:
                     await bot.send_message(uid, veto_msg, parse_mode="HTML")
@@ -2444,98 +2542,37 @@ async def _check_and_execute_auto_buy_impl(
                         await bot.send_message(uid, fail_msg, parse_mode="HTML")
                     except Exception:
                         pass
-                    if await _can_open_paper(cand["icao"], cand["target_date"]):
-                        await asyncio.to_thread(
-                            add_position,
-                            uid,
-                            cand["icao"],
-                            cand["outcomes"],
-                            cand["target_date"],
-                            cand["price_cents"],
-                            shares,
-                            cand["token_id"],
-                            1,  # is_paper = 1
-                            cand["conf_score"],
-                        )
-                        opened_paper_keys.add((cand["icao"], cand["target_date"]))
-                        open_allocated += trade_cost
-                        await asyncio.to_thread(
-                            record_daily_action,
-                            uid, "BUY_PAPER", cand["icao"], cand["outcomes"], cand["price_cents"],
-                            {
-                                "amount_usd": trade_cost,
-                                "shares": shares,
-                                "risk_pct": risk_pct,
-                                "conf_score": cand["conf_score"],
-                                "conf_label": cand["conf_label"],
-                                "paper_reason": f"Отказ биржи: {err_text}",
-                                "reasons": cand["conf_reasons"],
-                            }
-                        )
-            # 2. Бумажная сделка
+                    await _open_paper_trade(
+                        cand,
+                        f"Отказ биржи: {err_text}",
+                        is_ai_approved_flag=is_ai_approved,
+                        ai_reason_str=ai_reason,
+                        send_notify=False,
+                    )
+            # 2. Бумажная сделка (считается строго от бумажного банка)
             else:
-                if not await _can_open_paper(cand["icao"], cand["target_date"]):
-                    continue
-                await asyncio.to_thread(
-                    add_position,
-                    uid,
-                    cand["icao"],
-                    cand["outcomes"],
-                    cand["target_date"],
-                    cand["price_cents"],
-                    shares,
-                    cand["token_id"],
-                    1,  # is_paper = 1
-                    cand["conf_score"],
-                )
-                opened_paper_keys.add((cand["icao"], cand["target_date"]))
-                open_allocated += trade_cost
-                free_cash = max(0.0, effective_balance - open_allocated)
                 if mode == "PAPER":
-                    reason_note = f"Режим бота: 🧪 ТЕСТ (риск {risk_pct}% от банка)"
+                    reason_note = f"Режим бота: 🧪 ТЕСТ (риск от бумажного банка)"
                 elif not has_pk:
                     reason_note = "Приватный ключ не подключен (демо-тест)"
                 elif free_cash < trade_cost:
-                    reason_note = f"Баланса (${free_cash:.2f}) не хватает для ордера ${trade_cost:.2f}"
-                elif cand["conf_score"] < 80.0:
-                    reason_note = f"Уверенность ({cand['conf_score']:.0f}/100) ниже порога боевого входа (80)"
+                    reason_note = f"Реального баланса (${free_cash:.2f}) не хватает для ордера ${trade_cost:.2f}"
+                elif cand["conf_score"] < min_conf_thresh:
+                    reason_note = f"Уверенность ({cand['conf_score']:.0f}/100) ниже порога боевого входа ({min_conf_thresh:.0f})"
                 else:
-                    reason_note = "Вторичный сигнал (капитал распределен в топ-1)"
+                    reason_note = "Вторичный сигнал (реальный капитал распределен в топ-1)"
 
-                await asyncio.to_thread(
-                    record_daily_action,
-                    uid, "BUY_PAPER", cand["icao"], cand["outcomes"], cand["price_cents"],
-                    {
-                        "amount_usd": trade_cost,
-                        "shares": shares,
-                        "risk_pct": risk_pct,
-                        "conf_score": cand["conf_score"],
-                        "conf_label": cand["conf_label"],
-                        "paper_reason": reason_note,
-                        "reasons": cand["conf_reasons"],
-                        "ai_verdict": ai_reason,
-                    }
+                await _open_paper_trade(
+                    cand,
+                    reason_note,
+                    is_ai_approved_flag=is_ai_approved,
+                    ai_reason_str=ai_reason,
+                    send_notify=True,
+                    show_ai_line=(idx == 0 and cand["conf_score"] >= 75.0),
                 )
-
-                reasons_str = "\n".join(f"• {r}" for r in cand["conf_reasons"])
-                ai_paper_line = f"• <b>AI-валидация:</b> {'🟢 ОДОБРЕНО' if is_ai_approved else '🛑 ВЕТО'} (<i>{ai_reason}</i>)\n" if (idx == 0 and cand["conf_score"] >= 75.0) else ""
-                paper_msg = (
-                    f"📝 <b>Босс, взял новую бумажную цель, всё сделано как положено!</b>\n\n"
-                    f"• <b>Локация:</b> {cand['city_name']}\n"
-                    f"• <b>Исход:</b> <code>{cand['outcomes']}</code>\n"
-                    f"• <b>Виртуальная цена входа:</b> <b>{cand['price_cents']:.0f}¢</b>\n"
-                    f"• <b>Виртуальный баланс:</b> <b>${effective_balance:.2f} USDC</b> (свободно: <b>${free_cash:.2f} USDC</b>)\n"
-                    f"• <b>Сайз позиции:</b> <b>${trade_cost:.2f} USDC</b> (доля: <b>{risk_pct}%</b> от депозита | ~{shares:.2f} шт.)\n"
-                    f"• <b>Рейтинг надежности:</b> {cand['conf_label']} (<b>{cand['conf_score']:.0f}/100</b>)\n"
-                    f"{ai_paper_line}"
-                    f"• <b>Причина виртуального входа:</b> <i>{reason_note}</i>\n"
-                    f"<b>Факторы выбора:</b>\n{reasons_str}\n\n"
-                    f"📊 <i>Бот ведет позицию. Маркетмейкерам приготовиться.</i>"
-                )
-                try:
-                    await bot.send_message(uid, paper_msg, parse_mode="HTML")
-                except Exception as err:
-                    logger.debug(f"Не удалось отправить уведомление о бумажной сделке: {err}")
+                if mode == "PAPER":
+                    open_allocated = paper_open_allocated
+                    free_cash = paper_free_cash
 
         try:
             from state_sync import sync_state_to_telegram
@@ -2603,13 +2640,46 @@ async def run_position_monitor(bot: Bot) -> None:
 
                     target_date = str(pos.get("target_date") or "").strip()
                     # Закрываем сделку как архивную ТОЛЬКО если дата станции строго опережает target_date
-                    # (например, в Мадриде уже наступил следующий календарный день)
+                    # (например, в Мадриде уже наступил следующий календарный день) — с честной проверкой итога!
                     if target_date and target_date < local_date_str:
+                        exit_p = 0.0
+                        exit_reason = "Рынок завершен (экспирация)"
+                        try:
+                            poly_ev = await find_city_weather_event(icao, target_date)
+                            if poly_ev and poly_ev.get("markets"):
+                                ob_exp = parse_markets_orderbook(poly_ev.get("markets", []))
+                                resolved_p = get_current_outcome_price(
+                                    ob_exp,
+                                    str(pos.get("outcomes") or ""),
+                                    token_id=str(pos.get("token_id") or "") or None,
+                                )
+                                if resolved_p is not None:
+                                    if resolved_p >= 90.0:
+                                        exit_p = 100.0
+                                        exit_reason = "Рынок завершен: исход выиграл (экспирация 100¢)"
+                                    elif resolved_p <= 10.0:
+                                        exit_p = 0.0
+                                        exit_reason = "Рынок завершен: исход проиграл (экспирация 0¢)"
+                                    else:
+                                        # Если только что наступила полночь (до 02:00) и рынок еще не рассчитался — даем дорассчитаться
+                                        if local_dt.hour < 2:
+                                            continue
+                                        exit_p = round(float(resolved_p), 1)
+                                        exit_reason = f"Рынок завершен: расчет по последней цене ({exit_p:.1f}¢)"
+                            elif float(pos.get("peak_price") or 0.0) >= 85.0:
+                                exit_p = 100.0
+                                exit_reason = "Рынок завершен: исход подтвержден пиком >=85¢ (экспирация)"
+                        except Exception as err_exp:
+                            logger.warning(f"Не удалось проверить итог экспирации {icao} ({target_date}): {err_exp}")
+                            if float(pos.get("peak_price") or 0.0) >= 85.0:
+                                exit_p = 100.0
+                                exit_reason = "Рынок завершен: исход подтвержден пиком >=85¢ (экспирация)"
+
                         await asyncio.to_thread(
                             close_position_with_exit,
                             pos["id"],
-                            0.0,
-                            "Рынок завершен (экспирация)"
+                            exit_p,
+                            exit_reason,
                         )
                         try:
                             from state_sync import sync_state_to_telegram

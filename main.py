@@ -427,7 +427,7 @@ async def main() -> None:
     import concurrent.futures
     try:
         loop = asyncio.get_running_loop()
-        loop.set_default_executor(concurrent.futures.ThreadPoolExecutor(max_workers=16, thread_name_prefix="WeatherWorker"))
+        loop.set_default_executor(concurrent.futures.ThreadPoolExecutor(max_workers=6, thread_name_prefix="WeatherWorker"))
     except Exception as e_pool:
         logger.debug(f"Не удалось переопределить default_executor: {e_pool}")
 
