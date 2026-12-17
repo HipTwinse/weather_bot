@@ -519,3 +519,42 @@ async def fetch_clob_token_price(token_id: str) -> Optional[float]:
         logger.debug(f"Ошибка получения прямой цены CLOB для {token_id}: {e}")
     return None
 
+
+async def fetch_clob_best_prices(token_id: str) -> Dict[str, Optional[float]]:
+    """
+    Запрашивает реальные живые цены стакана CLOB: Best Ask (цена покупки, side=buy)
+    и Best Bid (цена продажи, side=sell), а также спред между ними в центах.
+    """
+    res: Dict[str, Optional[float]] = {"ask_cents": None, "bid_cents": None, "spread_cents": None}
+    if not token_id:
+        return res
+    headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}
+
+    async def _fetch_side(session: aiohttp.ClientSession, side: str) -> Optional[float]:
+        url = f"https://clob.polymarket.com/price?token_id={token_id}&side={side}"
+        try:
+            async with session.get(url, headers=headers, timeout=aiohttp.ClientTimeout(total=3.0)) as resp:
+                if resp.status == 200:
+                    data = await resp.json()
+                    raw_p = data.get("price")
+                    if raw_p is not None:
+                        val = round(float(raw_p) * 100.0, 1)
+                        return val if val > 0 else None
+        except Exception:
+            return None
+        return None
+
+    try:
+        async with aiohttp.ClientSession() as session:
+            ask_c, bid_c = await asyncio.gather(
+                _fetch_side(session, "buy"),
+                _fetch_side(session, "sell"),
+            )
+            res["ask_cents"] = ask_c
+            res["bid_cents"] = bid_c
+            if ask_c is not None and bid_c is not None and ask_c >= bid_c:
+                res["spread_cents"] = round(ask_c - bid_c, 1)
+    except Exception as e:
+        logger.debug(f"Ошибка получения живого стакана CLOB для {token_id}: {e}")
+    return res
+

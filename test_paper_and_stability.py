@@ -104,3 +104,69 @@ def test_observed_daily_max_floor_persists_across_memory_reset(tmp_path, monkeyp
     # Симулируем рестарт контейнера (очистка оперативной памяти)
     auto_scanner._OBSERVED_DAILY_MAX.clear()
     assert auto_scanner._update_and_get_observed_daily_max("LEMD", 22.8, dt) == 24.0
+
+
+def test_estimate_strike_probability_and_kelly_sizing():
+    import auto_scanner
+
+    # Центрированный прогноз с плотным консенсусом моделей -> высокая вероятность
+    p_good = auto_scanner.estimate_strike_probability(
+        target_val=22.0,
+        models={"icon_global": 22.0, "ecmwf_hres": 22.1, "gfs_global": 21.9},
+        strike_low_c=21.5,
+        strike_high_c=22.5,
+        rem_hours=1.5,
+        observed_max_c=21.0,
+        raw_metar="LEMD 181200Z 00000KT CAVOK 21/05 Q1020",
+    )
+    assert p_good >= 0.65
+
+    # Страйк уже пробит вверх фактическим максимумом -> вероятность 0.01
+    p_busted = auto_scanner.estimate_strike_probability(
+        target_val=22.0,
+        models={"icon_global": 22.0},
+        strike_low_c=21.5,
+        strike_high_c=22.5,
+        rem_hours=1.0,
+        observed_max_c=22.6,
+        raw_metar="LEMD 181300Z 00000KT CAVOK 22/05 Q1020",
+    )
+    assert p_busted == 0.01
+
+    # Отрицательный EV отклоняется Келли
+    neg_ev = database.calculate_risk_managed_order_size(
+        balance=55.0,
+        conf_score=85.0,
+        price_cents=48.0,
+        fair_prob=0.35,
+    )
+    assert neg_ev["allowed"] is False
+
+    # Положительный EV дает корректный Quarter-Kelly сайз (3%..12% банка)
+    pos_ev = database.calculate_risk_managed_order_size(
+        balance=55.0,
+        conf_score=85.0,
+        price_cents=40.0,
+        fair_prob=0.75,
+    )
+    assert pos_ev["allowed"] is True
+    assert 3.0 <= pos_ev["risk_pct"] <= 12.0
+
+
+def test_us_mesoscale_hrrr_nbm_priority_target():
+    import auto_scanner
+
+    val, label = auto_scanner._calc_raw_priority_target(
+        "KLGA",
+        {
+            "hrrr_conus": 14.0,
+            "nbm_conus": 14.2,
+            "gfs_global": 16.5,
+            "ecmwf_hres": 16.0,
+            "icon_global": 15.8,
+        },
+        avg_peak=15.3,
+        raw_metar="KLGA 181200Z 18008KT BKN040 12/05 Q1015",
+    )
+    assert "HRRR" in label and "NBM" in label
+    assert 14.0 <= val <= 14.5

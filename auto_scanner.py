@@ -1154,8 +1154,26 @@ def _calc_raw_priority_target(
         return avg_peak, f"Консенсус ({avg_peak:.1f}°C)"
 
     elif icao in ("KLGA", "KMIA", "KORD", "KJFK"):
-        # США: консенсус GFS + ECMWF + ICON (не полагаемся вслепую на один европейский ICON)
-        us_vals = sorted(v for v in (gfs_val, ecm_val, icon_val) if v is not None)
+        # США: приоритет 3-км почасовым мезомасштабным моделям (HRRR + NBM) в связке с GFS/ECMWF/ICON
+        hrrr_val = models.get("hrrr_conus")
+        nbm_val = models.get("nbm_conus")
+        meso_vals = [v for v in (hrrr_val, nbm_val) if v is not None]
+        global_vals = [v for v in (gfs_val, ecm_val, icon_val) if v is not None]
+        if meso_vals:
+            # Взвешенная медиана: мезомасштабные 3-км модели получают двойной вес
+            weighted_pool = sorted(meso_vals * 2 + global_vals)
+            mid_idx = len(weighted_pool) // 2
+            val = (
+                round((weighted_pool[mid_idx - 1] + weighted_pool[mid_idx]) / 2.0, 1)
+                if len(weighted_pool) % 2 == 0
+                else round(weighted_pool[mid_idx], 1)
+            )
+            meso_tag = "+".join(
+                name for name, v in (("HRRR", hrrr_val), ("NBM", nbm_val)) if v is not None
+            )
+            return val, f"US 3km {meso_tag} + Консенсус ({val:.1f}°C)"
+
+        us_vals = sorted(global_vals)
         if len(us_vals) == 3:
             val = round(us_vals[1], 1)
             return val, f"US Медиана GFS/ECMWF/ICON ({val:.1f}°C)"
@@ -1596,11 +1614,14 @@ async def _check_and_execute_auto_sell_impl(
     cur_price = get_current_outcome_price(orderbook, target_outcomes, token_id=pos.get("token_id"))
     token_id = pos.get("token_id") or get_outcome_token_id(orderbook, target_outcomes)
 
-    # Резервный опрос прямой цены с Polymarket CLOB при отсутствии данных в стакане
-    if (cur_price is None or cur_price <= 0) and token_id:
-        clob_price = await fetch_clob_token_price(token_id)
-        if clob_price is not None and clob_price > 0:
-            cur_price = clob_price
+    # Приоритет живой цене продажи (Best Bid) напрямую из стакана CLOB вместо кэшированной витринной цены Gamma
+    if token_id:
+        try:
+            clob_bid = await fetch_clob_token_price(token_id)
+            if clob_bid is not None and clob_bid > 0:
+                cur_price = clob_bid
+        except Exception:
+            pass
 
     if cur_price is None or cur_price <= 0:
         return None
@@ -1624,11 +1645,11 @@ async def _check_and_execute_auto_sell_impl(
     from polymarket_service import parse_strike_bounds_c
     strike_low_c, strike_high_c, target_temp = parse_strike_bounds_c(target_outcomes)
 
-    # 1. Активация трейлинга: при уверенном профите от цены входа (+20% и >= +7¢, либо прирост >= +12¢)
+    # 1. Активация антишумового трейлинга: при уверенном профите (+25% и >= +9¢, либо прирост >= +14¢)
     if not trailing_active:
         if entry_price > 0 and (
-            ((cur_price - entry_price) / entry_price >= 0.20 and (cur_price - entry_price) >= 7.0)
-            or (cur_price - entry_price) >= 12.0
+            ((cur_price - entry_price) / entry_price >= 0.25 and (cur_price - entry_price) >= 9.0)
+            or (cur_price - entry_price) >= 14.0
         ):
             trailing_active = 1
             await asyncio.to_thread(update_position_trailing, pos_id, peak_price, 1)
@@ -1666,13 +1687,26 @@ async def _check_and_execute_auto_sell_impl(
         _POSITION_HARD_DROP_TRACKER.pop(pos_id, None)
         hard_drop_duration = 0.0
 
-    # Триггер А-0: Абсолютный Тейк-Профит (фиксация при супер-цене >= 75¢)
-    if cur_price >= 75.0:
+    # Умный тейк-профит: если максимум дня уже в границах выигрышного страйка и окно прогрева почти закрыто,
+    # НЕ отдаем маркетмейкерам легкие последние +25¢ на 75¢ — держим до 92¢/экспирации!
+    is_locked_winner = (
+        strike_low_c is not None
+        and effective_high_c is not None
+        and effective_high_c >= strike_low_c
+        and (strike_high_c is None or effective_high_c < strike_high_c)
+        and (local_time_val >= (heating_cutoff - 1.0) or strike_high_c is None or rate_val <= 0.15)
+    )
+    trail_pullback = max(8.0, round(peak_price * 0.14, 1))
+
+    # Триггер А-0: Умный Тейк-Профит (92¢+ всегда, либо 75¢+ если исход еще не зафиксирован)
+    if cur_price >= 92.0:
+        trigger_reason = f"🚨 ФИНАЛЬНЫЙ ТЕЙК-ПРОФИТ ({cur_price:.0f}¢): Почти потолок 100¢, забираем чистую прибыль без риска"
+    elif cur_price >= 75.0 and not is_locked_winner:
         trigger_reason = f"🚨 ТЕЙК-ПРОФИТ (ЦЕЛЬ ВЫШЕ 75¢): Цена в стакане {cur_price:.0f}¢, фиксация сверхприбыли"
 
-    # Триггер А-1: Трейлинг-выход (замок прибыли сработал на откате 5¢ от пика, строго в плюсе относительно входа)
-    elif trailing_active and (peak_price - cur_price) >= 5.0 and cur_price > entry_price and cur_price > 0:
-        trigger_reason = f"🎉 ТРЕЙЛИНГ-ТЕЙК (ЗАМОК ПРИБЫЛИ): Пик был {peak_price:.0f}¢, выход на откате по {cur_price:.0f}¢"
+    # Триггер А-1: Антишумовой трейлинг-выход (откат >= max(8¢, 14% от пика), строго в плюсе относительно входа)
+    elif trailing_active and (peak_price - cur_price) >= trail_pullback and cur_price > entry_price and cur_price > 0:
+        trigger_reason = f"🎉 ТРЕЙЛИНГ-ТЕЙК (ЗАМОК ПРИБЫЛИ): Пик был {peak_price:.0f}¢, выход на откате {trail_pullback:.0f}¢ по {cur_price:.0f}¢"
 
     # Триггер А-2: Безубыток после трейлинга (Breakeven Lock: возврат к цене входа или ниже после активации трейлинга)
     elif trailing_active and cur_price <= entry_price and cur_price > 0:
@@ -1947,6 +1981,53 @@ async def _check_and_execute_auto_sell_impl(
         return None
 
 
+def estimate_strike_probability(
+    target_val: float,
+    models: Dict[str, float],
+    strike_low_c: Optional[float],
+    strike_high_c: Optional[float],
+    rem_hours: float = 3.0,
+    observed_max_c: Optional[float] = None,
+    raw_metar: str = "",
+) -> float:
+    """
+    Оценивает честную вероятность попадания дневного максимума в границы страйка [strike_low_c, strike_high_c)
+    через нормальное распределение (Gaussian CDF) с динамическим разбросом sigma:
+    учитывает разброс моделей, оставшееся время прогрева, облачность и уже зафиксированный максимум дня.
+    """
+    if strike_high_c is not None and observed_max_c is not None and observed_max_c >= strike_high_c:
+        return 0.01
+
+    def _norm_cdf(x: float, mu: float, sigma: float) -> float:
+        return 0.5 * (1.0 + math.erf((x - mu) / (sigma * math.sqrt(2.0))))
+
+    vals = [float(v) for v in models.values() if v is not None]
+    if len(vals) >= 2:
+        mean_v = sum(vals) / len(vals)
+        model_std = math.sqrt(sum((v - mean_v) ** 2 for v in vals) / len(vals))
+    else:
+        model_std = 0.65
+
+    # Базовая неопределенность зависит от оставшихся часов до пика и ясности неба
+    time_sigma = 0.35 + 0.12 * max(0.0, min(rem_hours, 6.0))
+    sky_factor = 0.90 if any(c in raw_metar for c in ("CAVOK", "CLR", "SKC")) else (1.15 if has_real_low_cloud(raw_metar) else 1.0)
+    sigma = max(0.45, min(2.0, math.hypot(model_std, time_sigma) * sky_factor))
+
+    mu = float(target_val)
+    if observed_max_c is not None and observed_max_c > mu:
+        mu = float(observed_max_c)
+
+    p_upper = 1.0 if strike_high_c is None else _norm_cdf(strike_high_c, mu, sigma)
+    p_lower = 0.0 if strike_low_c is None else _norm_cdf(strike_low_c, mu, sigma)
+
+    # Если наблюдаемый максимум уже внутри выигрышного страйка, нижний барьер уже преодолен
+    if strike_low_c is not None and observed_max_c is not None and observed_max_c >= strike_low_c:
+        p_lower = 0.0
+
+    prob = max(0.01, min(0.99, p_upper - p_lower))
+    return round(prob, 4)
+
+
 def calculate_candidate_confidence(
     icao: str,
     models: Dict[str, float],
@@ -2212,13 +2293,71 @@ async def _check_and_execute_auto_buy_impl(
             token_id = matched_item.get("token_id", "")
             title = matched_item.get("title", strike_str)
 
-            # Отсекаем неликвид дешевле 20¢ и перегретый рынок дороже 55¢ (защита риск-профиля)
-            if price_cents < 20.0 or price_cents > 55.0:
+            # Проверяем живой биржевой стакан (Best Ask и спред), чтобы не переплачивать на широком спреде
+            if token_id:
+                try:
+                    from polymarket_service import fetch_clob_best_prices
+                    live_book = await fetch_clob_best_prices(token_id)
+                    if live_book.get("ask_cents") is not None and live_book["ask_cents"] > 0:
+                        price_cents = live_book["ask_cents"]
+                    spread_c = live_book.get("spread_cents")
+                    if spread_c is not None and spread_c > 14.0:
+                        await asyncio.to_thread(
+                            record_daily_action,
+                            uid, "SKIP", icao, title, price_cents,
+                            {"reason": f"Слишком широкий спред в стакане ({spread_c:.0f}¢ > 14¢)"}
+                        )
+                        continue
+                except Exception:
+                    pass
+
+            # Честная оценка вероятности и математического перевеса (EV) вместо слепого коридора 20-55¢
+            from polymarket_service import parse_strike_bounds_c
+            s_low_c, s_high_c, _ = parse_strike_bounds_c(title)
+            fair_prob = estimate_strike_probability(
+                target_val=target_val,
+                models=models,
+                strike_low_c=s_low_c,
+                strike_high_c=s_high_c,
+                rem_hours=rem_h_entry,
+                observed_max_c=observed_max_c,
+                raw_metar=raw_metar,
+            )
+            edge_cents = round(fair_prob * 100.0 - price_cents, 1)
+
+            # Рабочий EV-коридор: 15-72¢, но дороже 55¢ — только верняки (шанс >= 72% и перевес >= +12¢)
+            if price_cents < 15.0 or price_cents > 72.0:
                 await asyncio.to_thread(
                     record_daily_action,
-                    uid, "SKIP", icao, strike_str, price_cents,
+                    uid, "SKIP", icao, title, price_cents,
                     {
-                        "reason": f"Цена вне рабочего диапазона 20-55¢ ({price_cents:.0f}¢)",
+                        "reason": f"Цена вне рабочего EV-диапазона 15-72¢ ({price_cents:.0f}¢)",
+                        "metar_obs_utc": cm.get("metar_obs_utc"),
+                        "metar_lag_sec": cm.get("metar_lag_sec"),
+                        "metar_source": cm.get("metar_source"),
+                    }
+                )
+                continue
+
+            if price_cents > 55.0 and (fair_prob < 0.72 or edge_cents < 12.0):
+                await asyncio.to_thread(
+                    record_daily_action,
+                    uid, "SKIP", icao, title, price_cents,
+                    {
+                        "reason": f"Дорогой вход ({price_cents:.0f}¢) без достаточного перевеса (шанс {fair_prob*100:.0f}%, перевес {edge_cents:+.0f}¢)",
+                        "metar_obs_utc": cm.get("metar_obs_utc"),
+                        "metar_lag_sec": cm.get("metar_lag_sec"),
+                        "metar_source": cm.get("metar_source"),
+                    }
+                )
+                continue
+
+            if edge_cents < 8.0:
+                await asyncio.to_thread(
+                    record_daily_action,
+                    uid, "SKIP", icao, title, price_cents,
+                    {
+                        "reason": f"Недостаточный математический перевес (шанс {fair_prob*100:.0f}% vs цена {price_cents:.0f}¢, перевес {edge_cents:+.0f}¢ < +8¢)",
                         "metar_obs_utc": cm.get("metar_obs_utc"),
                         "metar_lag_sec": cm.get("metar_lag_sec"),
                         "metar_source": cm.get("metar_source"),
@@ -2229,12 +2368,18 @@ async def _check_and_execute_auto_buy_impl(
             conf_score, conf_label, conf_reasons = calculate_candidate_confidence(
                 icao, models, raw_metar, target_strike, price_cents, rate_val, local_hour
             )
+            # Бонус рейтинга за подтвержденный высокий EV-перевес при цене > 55¢
+            if price_cents > 55.0 and edge_cents >= 12.0 and fair_prob >= 0.72:
+                conf_score = min(100.0, conf_score + 20.0)
+            conf_reasons = list(conf_reasons) + [
+                f"Мат. перевес: шанс {fair_prob*100:.0f}% vs рынок {price_cents:.0f}¢ (+{edge_cents:.0f}¢ EV)"
+            ]
 
             # Кандидат принимается к покупке только если уверенность >= 70
             if conf_score < 70.0:
                 await asyncio.to_thread(
                     record_daily_action,
-                    uid, "SKIP", icao, strike_str, price_cents,
+                    uid, "SKIP", icao, title, price_cents,
                     {
                         "reason": f"Низкий рейтинг надежности ({conf_score:.0f}/100)",
                         "reasons": conf_reasons,
@@ -2248,10 +2393,12 @@ async def _check_and_execute_auto_buy_impl(
             candidates.append({
                 "icao": icao,
                 "city_name": cm.get("city_name", icao),
-                "outcomes": strike_str,
+                "outcomes": title if matched_item.get("is_fahrenheit") else strike_str,
                 "target_date": target_date,
                 "token_id": token_id,
                 "price_cents": price_cents,
+                "fair_prob": fair_prob,
+                "edge_cents": edge_cents,
                 "conf_score": conf_score,
                 "conf_label": conf_label,
                 "conf_reasons": conf_reasons,
@@ -2337,6 +2484,7 @@ async def _check_and_execute_auto_buy_impl(
                 price_cents=cand_item["price_cents"],
                 max_portfolio_exposure_pct=0.50,
                 open_positions_allocated_usd=paper_open_allocated,
+                fair_prob=cand_item.get("fair_prob"),
             )
             if not p_sizing["allowed"] or paper_free_cash < p_sizing["cost_usd"]:
                 return None
@@ -2414,13 +2562,14 @@ async def _check_and_execute_auto_buy_impl(
                     )
                 continue
 
-            # Проверяем мани-менеджмент и допустимый размер позиции
+            # Проверяем мани-менеджмент и допустимый размер позиции (с настоящим Quarter-Kelly по fair_prob)
             sizing = calculate_risk_managed_order_size(
                 balance=effective_balance,
                 conf_score=cand["conf_score"],
                 price_cents=cand["price_cents"],
                 max_portfolio_exposure_pct=0.50,
                 open_positions_allocated_usd=open_allocated,
+                fair_prob=cand.get("fair_prob"),
             )
 
             if not sizing["allowed"]:

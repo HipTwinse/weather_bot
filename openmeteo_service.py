@@ -110,6 +110,44 @@ MODEL_CONFIGS = {
     }
 }
 
+# Сверхточные мезомасштабные модели для континентальных США (CONUS, шаг 2.5-3 км, обновление каждый час)
+US_MESOSCALE_MODEL_CONFIGS = {
+    "hrrr_conus": {
+        "api_param": "ncep_hrrr_conus",
+        "metadata_key": "ncephrrrconus",
+        "is_primary": True,
+        "model_info": {
+            "id": "ncep_hrrr_conus",
+            "name": "NOAA HRRR 3km CONUS",
+            "spatial_resolution_km": 3.0,
+            "native_temporal_resolution_seconds": 3600,
+            "api_temporal_resolution": "hourly"
+        },
+        "data_provenance": {
+            "native_timestep_seconds": 3600,
+            "api_timestep_seconds": 3600,
+            "temporally_interpolated": False
+        }
+    },
+    "nbm_conus": {
+        "api_param": "ncep_nbm_conus",
+        "metadata_key": "ncepnbmconus",
+        "is_primary": True,
+        "model_info": {
+            "id": "ncep_nbm_conus",
+            "name": "NOAA NBM 2.5km CONUS",
+            "spatial_resolution_km": 2.5,
+            "native_temporal_resolution_seconds": 3600,
+            "api_temporal_resolution": "hourly"
+        },
+        "data_provenance": {
+            "native_timestep_seconds": 3600,
+            "api_timestep_seconds": 3600,
+            "temporally_interpolated": False
+        }
+    },
+}
+
 # Заголовок для предотвращения сброса соединения со стороны Cloudflare WAF
 DEFAULT_HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
@@ -401,8 +439,14 @@ def fetch_openmeteo_forecast(
     expected_hours = _get_expected_local_hours(iana_timezone, target_date_local)
     updates_meta = fetch_model_updates_metadata()
 
+    # Для станций континентальных США (CONUS) автоматически добавляем 3-км почасовые HRRR + NBM в тот же пакетный запрос
+    is_us_conus = (24.0 <= float(latitude) <= 50.0) and (-125.0 <= float(longitude) <= -66.0)
+    active_model_configs = dict(MODEL_CONFIGS)
+    if is_us_conus:
+        active_model_configs.update(US_MESOSCALE_MODEL_CONFIGS)
+
     # Формируем объединенный список моделей через запятую
-    models_csv = ",".join(cfg["api_param"] for cfg in MODEL_CONFIGS.values())
+    models_csv = ",".join(cfg["api_param"] for cfg in active_model_configs.values())
     hourly_param_str = ",".join(HOURLY_VARIABLES)
 
     url = "https://api.open-meteo.com/v1/forecast"
@@ -446,7 +490,7 @@ def fetch_openmeteo_forecast(
             hourly_raw = {}
             times = []
 
-    for model_key, cfg in MODEL_CONFIGS.items():
+    for model_key, cfg in active_model_configs.items():
         api_param = cfg["api_param"]
         model_updates = updates_meta.get(model_key, {})
         

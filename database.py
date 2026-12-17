@@ -735,6 +735,7 @@ def calculate_risk_managed_order_size(
     price_cents: float,
     max_portfolio_exposure_pct: float = 0.50,
     open_positions_allocated_usd: float = 0.0,
+    fair_prob: Optional[float] = None,
 ) -> Dict[str, Any]:
     """
     Рассчитывает объем ордера и долю депозита по строгим правилам риск-менеджмента:
@@ -815,8 +816,20 @@ def calculate_risk_managed_order_size(
             "reason": f"Лимит риска портфеля (50% в рынке): доступно ${remaining_portfolio_capital:.2f} < мин. ордера $1.08"
         }
 
-    # Процент риска от баланса по рейтингу надежности
-    if conf_score >= 90.0:
+    # Процент риска от баланса: настоящий Quarter-Kelly при наличии оценки вероятности, иначе ступени по рейтингу
+    if fair_prob is not None:
+        p = max(0.01, min(0.99, float(fair_prob)))
+        c = max(0.01, min(0.95, float(price_cents) / 100.0))
+        edge = p - c
+        if edge <= 0.0:
+            return {
+                "cost_usd": 0.0, "shares": 0.0, "risk_pct": 0.0,
+                "allowed": False,
+                "reason": f"Нет математического перевеса (шанс {p*100:.0f}% <= цены {price_cents:.0f}¢)"
+            }
+        full_kelly = edge / max(0.05, 1.0 - c)
+        risk_pct = max(0.03, min(0.12, round(full_kelly * 0.25, 4)))
+    elif conf_score >= 90.0:
         risk_pct = 0.10  # 10% от капитала
     elif conf_score >= 80.0:
         risk_pct = 0.07  # 7% от капитала
