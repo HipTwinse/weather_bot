@@ -161,6 +161,50 @@ async def run_health_check_server() -> None:
             except Exception:
                 sniper_info = {}
 
+            paper_info = {}
+            if admin_id:
+                try:
+                    from database import get_trading_stats, get_user_positions_split
+                    uid = int(admin_id)
+                    t_stats = get_trading_stats(uid)
+                    real_open, paper_open = get_user_positions_split(uid)
+                    paper_info = {
+                        "balance": t_stats.get("paper_balance", {}),
+                        "metrics": t_stats.get("paper", {}),
+                        "real_metrics": t_stats.get("real", {}),
+                        "open_real_count": len(real_open),
+                        "open_paper_count": len(paper_open),
+                        "open_paper": [
+                            {
+                                "icao": p.get("icao"),
+                                "outcomes": p.get("outcomes"),
+                                "target_date": p.get("target_date"),
+                                "entry_price": p.get("entry_price"),
+                                "shares": p.get("shares"),
+                                "created_at": p.get("created_at"),
+                            }
+                            for p in paper_open[:10]
+                        ],
+                        "recent_closed": [
+                            {
+                                "icao": r.get("icao"),
+                                "outcomes": r.get("outcomes"),
+                                "target_date": r.get("target_date"),
+                                "entry_price": r.get("entry_price"),
+                                "exit_price": r.get("exit_price"),
+                                "pnl_cents": r.get("pnl_cents"),
+                                "pnl_percent": r.get("pnl_percent"),
+                                "shares": r.get("shares"),
+                                "exit_reason": r.get("exit_reason"),
+                                "is_paper": bool(r.get("is_paper")),
+                                "time_khv": r.get("local_khv_time"),
+                            }
+                            for r in t_stats.get("recent", [])[:10]
+                        ],
+                    }
+                except Exception as e_paper:
+                    paper_info = {"error": f"{type(e_paper).__name__}: {e_paper}"}
+
             diag = {
                 "status": "online",
                 "version": "v8.3-sniper",
@@ -179,6 +223,7 @@ async def run_health_check_server() -> None:
                 "wallet": w_info,
                 "clob": clob_info,
                 "sniper": sniper_info,
+                "paper": paper_info,
                 "recent_logs": list(_MEM_LOG_HANDLER.buffer)[-35:],
             }
             return web.json_response(diag)
